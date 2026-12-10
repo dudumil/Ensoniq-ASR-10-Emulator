@@ -92,7 +92,7 @@ in the same folder (it can keep your ROMs, disk images and settings).
 
 ## You need your own ROM and OS disk
 
-The ROM and the operating system belong to Ensoniq/E-mu and are **not included**. Put them in the
+The ROM and the operating system belong to Ensoniq/E-mu and are **not included**. You have to source them from your unit. Put them in the
 `roms` folder next to `asr10.exe` (Windows) or `ASR-10.app` (macOS):
 
 - the two v1.5 EPROMs: `asr-648c-lo-1.5b.bin` and `asr-65e0-hi-1.5b.bin` (or `asr_lo.bin` / `asr_hi.bin`);

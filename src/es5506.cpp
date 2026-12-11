@@ -1,4 +1,5 @@
 // Ensoniq ES5506 "OTTO" - see es5506.h for attribution.
+#include "state_io.h"
 #include <cstdlib>
 #include "es5506.h"
 
@@ -346,4 +347,9 @@ void ES5506::dump(FILE *f) const {
         fprintf(f, " v%02d cr=%04x ca=%d bank=%d fc=%05x start=%08x end=%08x acc=%08x lv=%04x rv=%04x k1=%04x k2=%04x ec=%03x\n",
             n, v.control, (v.control >> 10) & 7, (v.control >> 14) & 3, (unsigned)v.freqcount, (unsigned)v.start, (unsigned)v.end, (unsigned)v.accum, v.lvol, v.rvol, v.k1, v.k2, v.ecount);
     }
+}
+
+void ES5506::snap(StateIO &s) {
+    s.tag("OTTO");
+    s(cur_voice, m_voice, m_page, m_active_voices, m_mode, m_irqv, m_write_latch, m_read_latch, m_wst, m_wend, m_lrend);
 }

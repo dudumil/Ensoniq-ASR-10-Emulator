@@ -1,4 +1,5 @@
 // Ensoniq ES5510 ESP - see es5510.h for attribution.
+#include "state_io.h"
 #include "es5510.h"
 #include <cstring>
 #include <cstdio>
@@ -352,6 +353,8 @@ void ES5510::drain_pipeline() {
 }
 
 void ES5510::decode(int i) {
+    if (i >= 0x0c && i <= 0x0e)            // (see phaser_guard)
+        phaser_guard = instr[0x0c] == 0xff928cf39040ULL && instr[0x0d] == 0x8d9206fb9040ULL && instr[0x0e] == 0xff9492931040ULL;
     const uint64_t in = instr[i];
     Dec &d = dec[i];
     const OpSel &os = OPSEL[(in >> 8) & 0x0f];
@@ -385,6 +388,19 @@ void ES5510::finish_dec(Dec &d) {
 
 void ES5510::run_frame() {
     struct ServeRead { ES5510 *e; ~ServeRead() { if (e->read_pending >= 0) { e->gpr_latch = e->gpr[e->read_pending] & 0xffffff; e->read_pending = -1; } } } serve{ this };
+    // The PHASER+DDL of the OS ROM (ROM-37) sweeps its all-pass coefficient to CENTER + WIDTH x LFO.
+    // With the settings of its first variation (WIDTH=79, CENTER=-21) the two add up to exactly
+    // 100 % and the coefficient reaches -1.0 at the end of each sweep: there the all-pass stages
+    // stop being all-pass, and with the phaser's feedback the effect oscillates at the Nyquist
+    // frequency (thin, loud beeps). |CENTER| + |WIDTH| is kept to 127/128 (as with WIDTH=78).
+    if (phaser_guard) {
+        const int32_t c = sext24(gpr[0x8c]), w = sext24(gpr[0x8d]), lim = 0x7f0000;
+        const int32_t ac = c < 0 ? -c : c, aw = w < 0 ? -w : w;
+        if (ac + aw > lim) {
+            const int32_t nw = ac >= lim ? 0 : lim - ac;
+            gpr[0x8d] = (w < 0 ? -nw : nw) & 0x00ffffff;
+        }
+    }
     static const char *trace = getenv("ESP_TRACE");     // debug: "every,reg,reg,..." (hex GPR numbers)
     static long frames = 0;
     if (trace && state == RUNNING) {
@@ -565,4 +581,12 @@ void ES5510::list_program(FILE *f) {
         fprintf(f, "\n");
     }
     fprintf(f, "dlength=%06x memsiz shift=%d abase=%06x bbase=%06x dbase=%06x sigreg=%06x halted=%d host_serial=%02x\n", dlength, memshift, abase, bbase, dbase, sigreg, state == HALTED, host_serial);
+}
+
+void ES5510::snap(StateIO &s) {
+    s.tag("ESP ");
+    s(dram_mask, state, alu, mulacc, ram, ram_p, ram_pp, halt_asserted, read_pending, pc, refresh_pc, gpr, ser, machl,
+      mac_overflow, dil, memsiz, memmask, memincrement, memshift, dlength, abase, bbase, dbase, sigreg, mulshift, ccr,
+      cmr, dol, dol_count, instr, phaser_guard, dec, dram, dol_latch, dil_latch, gpr_latch, dadr_latch, instr_latch,
+      ram_ctl, host_control, host_serial);
 }

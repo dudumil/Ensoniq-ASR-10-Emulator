@@ -1,3 +1,5 @@
+#include "state_io.h"
+extern "C" { unsigned int m68k_state_size(void); void m68k_state_save(void *); void m68k_state_load(const void *); }
 // Ensoniq ASR-10 machine glue.
 //
 // Memory map (from the boot ROM's MC68302 chip-select programming):
@@ -131,6 +133,13 @@ void Asr10::set_ram_mb(int mb) {
     ram_mask = p - 1;
 }
 
+// A 68000 reset vector: an even stack pointer and an even start address inside the 24-bit bus.
+static bool rom_vector_ok(const std::vector<uint8_t> &r) {
+    if (r.size() < 8) return false;
+    const uint32_t ssp = (uint32_t)r[0] << 24 | r[1] << 16 | r[2] << 8 | r[3], pc = (uint32_t)r[4] << 24 | r[5] << 16 | r[6] << 8 | r[7];
+    return !(ssp & 1) && !(pc & 1) && pc < 0x1000000 && pc != 0;
+}
+
 bool Asr10::load_rom(const std::string &lo, const std::string &hi) {
     FILE *fl = u8fopen(lo.c_str(), "rb"), *fh = u8fopen(hi.c_str(), "rb");
     if (!fl || !fh) { if (fl) fclose(fl); if (fh) fclose(fh); return false; }
@@ -140,6 +149,16 @@ bool Asr10::load_rom(const std::string &lo, const std::string &hi) {
     if (nl != nh || nl == 0) return false;
     rom.resize(nl * 2);
     for (size_t i = 0; i < nl; i++) { rom[i * 2] = h[i]; rom[i * 2 + 1] = l[i]; }
+    // The two EPROMs given the wrong way round (low as high): the 68000 then fetches its reset vector
+    // byte-swapped and never starts - the display stays blank. When only the other order gives a valid
+    // reset vector, the two files are swapped here; when neither does, they are not ASR-10 ROMs.
+    if (!rom_vector_ok(rom)) {
+        std::vector<uint8_t> sw(rom.size());
+        for (size_t i = 0; i < nl; i++) { sw[i * 2] = l[i]; sw[i * 2 + 1] = h[i]; }
+        if (!rom_vector_ok(sw)) { fprintf(stderr, "ROM: %s / %s is not a valid ROM pair\n", lo.c_str(), hi.c_str()); rom.clear(); return false; }
+        rom.swap(sw); rom_swapped = true;
+        fprintf(stderr, "ROM: the low and high files are the wrong way round - used swapped\n");
+    }
     return true;
 }
 
@@ -159,9 +178,23 @@ bool Asr10::load_rom_interleaved(const std::string &path) {
     if (!f) return false;
     fseek(f, 0, SEEK_END); long sz = ftell(f); rewind(f);
     rom.resize(sz);
-    bool ok = fread(rom.data(), 1, sz, f) == (size_t)sz;
+    bool ok = sz > 0 && fread(rom.data(), 1, sz, f) == (size_t)sz;
     fclose(f);
+    if (ok && !rom_vector_ok(rom)) {           // saved byte-swapped (little-endian words)?
+        for (long i = 0; i + 1 < sz; i += 2) std::swap(rom[i], rom[i + 1]);
+        if (rom_vector_ok(rom)) rom_swapped = true;
+        else { fprintf(stderr, "ROM: %s is not a valid ROM\n", path.c_str()); rom.clear(); ok = false; }
+    }
     return ok;
+}
+
+void Asr10::watch_patch_select(uint8_t b) {
+    if (b >= 0xf8) return;                                  // realtime bytes keep the running status
+    if (b & 0x80) { ps_status = b; ps_got = 0; return; }
+    if ((ps_status & 0xf0) != 0xb0) return;
+    if (ps_got == 0) { ps_ctl = b; ps_got = 1; return; }
+    ps_got = 0;                                             // (running status: the next pair)
+    if (ps_ctl == 70) { set_patch_select(0, (b & 0x40) != 0); set_patch_select(1, (b & 0x20) != 0); }
 }
 
 void Asr10::set_patch_select(int i, bool down) {
@@ -454,30 +487,62 @@ void Asr10::feed_input(const float *lr, size_t frames, double rate) {
     in_count = input.size();
 }
 
-// A/D input: one stereo sample per audio frame, shifted MSB first into SCC1 (left)
-// and SCC2 (right), which DMA it into the sampling buffers in RAM.
+// A/D input: one stereo sample per audio frame from the AD1879 (adc_in.h), shifted MSB first into
+// SCC1 (left) and SCC2 (right), which DMA it into the sampling buffers in RAM.
 void Asr10::input_frame(double frame_rate) {
     float l = in_last_l, r = in_last_r;      // on underrun hold the last value
     if (!imp.scc_sync_active(0) && !imp.scc_sync_active(1) && in_count.load() == 0) return;
     {
         std::lock_guard<std::mutex> g(input_mx);
+        // the decimator's band edges follow the converter's rate (its clock is 256 x the frame rate):
+        // passband to 0.4535 FS, stopband from 0.5458 FS, 115 dB; never past the computer's own band
+        const double ir = input_rate;
+        double cut = 0.49975 * frame_rate, tr = 0.0923 * frame_rate;
+        if (cut > 0.46 * ir) { cut = 0.46 * ir; tr = 0.04 * ir; }
+        in_adc.design(cut / ir, tr / ir, 115.0);
         if (input.size() >= 4) {
-            float t = (float)in_pos;
-            l = input[0] + (input[2] - input[0]) * t;
-            r = input[1] + (input[3] - input[1]) * t;
+            float v[2];
+            in_adc.read(in_pos, v, 2);
+            l = v[0]; r = v[1];
             in_pos += input_rate / frame_rate;
-            while (in_pos >= 1.0 && input.size() >= 4) { in_pos -= 1.0; input.pop_front(); input.pop_front(); }
+            const float g = input_gain.load(std::memory_order_relaxed);        // the Input Level pot
+            while (in_pos >= 1.0 && input.size() >= 4) {
+                in_pos -= 1.0;
+                // the modulator clips an overdriven input; the decimator then filters the clipped wave
+                in_adc.push(std::clamp(input[0] * g, -1.0f, 1.0f), std::clamp(input[1] * g, -1.0f, 1.0f));
+                input.pop_front(); input.pop_front();
+            }
+            // No standing delay: the queue only has to bridge one audio callback of the computer, so its
+            // lowest level over ~0.25 s should be near zero. When it stays higher (after the machine was
+            // held up - a long save, the window busy - or when the input device runs a little faster than
+            // the output), the surplus is dropped at once. Otherwise that delay stayed for good.
+            in_floor = std::min(in_floor, input.size());
+            if (++in_win >= (uint32_t)(frame_rate / 4)) {
+                const size_t keep = (size_t)(input_rate * 0.002) * 2;      // 2 ms of margin
+                if (in_floor != SIZE_MAX && in_floor > keep + (size_t)(input_rate * 0.003) * 2) {
+                    size_t drop = (in_floor - keep) & ~(size_t)1;
+                    input.erase(input.begin(), input.begin() + (ptrdiff_t)drop);
+                }
+                in_floor = SIZE_MAX; in_win = 0;
+            }
             in_count = input.size();
         }
     }
     in_last_l = l; in_last_r = r;
-    { const float g = input_gain.load(std::memory_order_relaxed); l *= g; r *= g; }   // Input Level pot
-    l = std::clamp(l, -1.0f, 1.0f); r = std::clamp(r, -1.0f, 1.0f);                  // the A/D clips
     in_peak = std::max(in_peak, std::max(std::fabs(l), std::fabs(r)));
     in_peak_ch[0] = std::max(in_peak_ch[0], std::fabs(l)); in_peak_ch[1] = std::max(in_peak_ch[1], std::fabs(r));
     if (DBG(ASR_DBG_IN)) { static uint64_t n = 0; if ((++n % 29760) == 0) fprintf(stderr, "IN frames=%llu t=%.3f fr=%.1f q=%zu voices=%d\n", (unsigned long long)n, total_cycles / cpu_clock, frame_rate, input.size(), otto.active_voices()); }
-    auto to_s16 = [](float x) -> int16_t { int v = (int)lrintf(x * 32767.0f); return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); };
-    int16_t sl = to_s16(l), sr = to_s16(r);
+    // the converter's own part: noise 103 dB under full scale (its dynamic range), a midscale offset
+    // and a gain mismatch between the channels (within the data sheet's typical values), 18 bits; the
+    // serial ports take the upper 16 bits (the lower two are cut off, not rounded)
+    const double nrm = 0.7071 * std::pow(10.0, -103.0 / 20.0);
+    auto conv = [&](float x, double offs, double gain) -> int16_t {
+        double v = x * gain + offs + nrm * in_noise.normal();
+        long c18 = (long)std::floor(v * 131072.0);
+        c18 = std::clamp(c18, -131072L, 131071L);
+        return (int16_t)(c18 >> 2);
+    };
+    int16_t sl = conv(l, 60.0 / 131072.0, 1.0), sr = conv(r, -45.0 / 131072.0, 0.99655);   // (-0.03 dB)
     if (digital_selected()) return;            // the SCCs take the DI-10's data then
     if (imp.scc_sync_active(0)) { imp.scc_sync_rx(0, (uint8_t)(sl >> 8)); imp.scc_sync_rx(0, (uint8_t)sl); }
     if (imp.scc_sync_active(1)) { imp.scc_sync_rx(1, (uint8_t)(sr >> 8)); imp.scc_sync_rx(1, (uint8_t)sr); }
@@ -589,4 +654,62 @@ void Asr10::run(int64_t clocks) {
     }
     const uint32_t act = fdc.activity + scsi.activity.load(std::memory_order_relaxed);
     if (act != disk_act) { disk_act = act; disk_clock = total_cycles; }
+}
+
+// ------------------------------------------------------------------ save states
+static uint64_t rom_id(const std::vector<uint8_t> &rom) {
+    uint64_t h = 1469598103934665603ull; for (uint8_t b : rom) h = (h ^ b) * 1099511628211ull; return h;
+}
+
+void Asr10::snap(StateIO &s) {
+    s.tag("ASR1");
+    std::vector<uint8_t> cpu(m68k_state_size());
+    if (s.saving) m68k_state_save(cpu.data());
+    s(cpu);
+    if (!s.saving && s.ok && cpu.size() == m68k_state_size()) m68k_state_load(cpu.data());
+    s.part(imp); s.part(duart); s.part(fdc); s.part(otto); s.part(esp); s.part(panel); s.part(scsi);
+    s.tag("MEM ");
+    s(ram);
+    if (!s.saving) ram_mask = (uint32_t)ram.size() - 1;
+    s(cs1, voice_slot_offset, otto_clock, esp_route, direct_mask, scsi_latch, last_dma_scsi);
+    s(total_cycles, disk_clock, disk_act, otto_acc, duart_acc, otto_irq, drive_ready, lrclk, pb_out, op_pins);
+    s(analog, motor_time, patch_button, audio_button, pa_dat, pa_ddr, dskchg_level, ps_status, ps_ctl, ps_got);
+    s(dig_locked, dig_lrclk, dig_last);
+    s.part(dac);
+    s.tag("END ");
+    if (!s.saving) {
+        rebuild_map();
+        // the activity counters of the drives are not part of the state: start from their current values
+        // (a change would count as disk activity: the plug-in would run ahead as while loading)
+        disk_act = fdc.activity + scsi.activity.load(std::memory_order_relaxed);
+    }
+}
+
+std::vector<uint8_t> Asr10::save_state_raw() {
+    StateIO s; s.saving = true;
+    s.out.reserve(ram.size() + (1 << 20));
+    uint64_t id = rom_id(rom); s(id);
+    std::string disk = fdc.has_disk() ? fdc.path : std::string(); s(disk);
+    snap(s);
+    return std::move(s.out);
+}
+std::vector<uint8_t> Asr10::pack_state(const std::vector<uint8_t> &raw) { return StateIO::pack(raw, "ASR-10"); }
+std::vector<uint8_t> Asr10::save_state() { return pack_state(save_state_raw()); }
+
+bool Asr10::load_state(const std::vector<uint8_t> &data, std::string *why) {
+    auto fail = [&](const char *w) { if (why) *why = w; return false; };
+    std::vector<uint8_t> raw;
+    if (!StateIO::unpack(data, "ASR-10", raw)) return fail("not an ASR-10 save state (or a damaged one)");
+    StateIO s; s.saving = false; s.p = raw.data(); s.e = raw.data() + raw.size();
+    uint64_t id = 0; std::string disk; s(id, disk);
+    if (!s.ok) return fail("damaged save state");
+    if (id != rom_id(rom)) return fail("the save state was made with other ROMs");
+    // the floppy: the one of the state goes back in from its file (unless it is in already)
+    bool missing = false;
+    if (!disk.empty() && (!fdc.has_disk() || fdc.path != disk)) missing = !insert_disk(disk);
+    else if (disk.empty() && fdc.has_disk()) eject_disk();
+    snap(s);
+    if (!s.ok) { reset(); return fail("damaged save state (the machine was restarted)"); }
+    if (why) *why = missing ? "the disk " + disk + " was not found: the drive is empty" : std::string();
+    return true;
 }

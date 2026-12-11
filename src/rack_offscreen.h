@@ -28,6 +28,10 @@ public:
     const uint32_t *pixels() const;
     int pitch() const;                      // bytes per row
     RackUI &ui() { return *rack; }
+    void set_colour(uint32_t vfd_colour, uint32_t accent) {      // display colour (and the panel's accent)
+        if (vfd && vfd->colour() != vfd_colour) { vfd->set_colour(vfd_colour); have_prev = false; }
+        if (rack && rack->accent() != accent) { rack->set_accent(accent); have_prev = false; }
+    }
     void set_lcd(bool on) { if (vfd && vfd->lcd() != on) { vfd->set_lcd(on); have_prev = false; } }   // purple LCD instead of the VFD
 
 private:

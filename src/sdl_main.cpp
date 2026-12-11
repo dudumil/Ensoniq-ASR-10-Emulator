@@ -12,9 +12,22 @@
 #include "search_dirs.h"
 #include "hfe_image.h"
 #include "settings.h"
+#include "safe_start.h"
+#include "state_slots.h"
+#include "display_colours.h"
+#include "faceplate.h"
+#include <array>
+#include "floppy_page.h"
+#include "os_disk.h"
+#include "scsi_page.h"
+#include "hq_scale.h"
+#include "sample_export.h"
+#include "raw_disk.h"
+#include "new_drive_sizes.h"
 #include "wav_recorder.h"
 #include <SDL.h>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -29,6 +42,9 @@
 #include <mutex>
 #include <memory>
 #include <filesystem>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 #include "../third_party/font8x8_basic.h"
 #ifdef ASR_WITH_RTMIDI
 #include "../third_party/RtMidi.h"
@@ -54,6 +70,25 @@ static void fill(int x, int y, int w, int h, uint32_t c) {
 static void frame(int x, int y, int w, int h, uint32_t c) {
     SDL_SetRenderDrawColor(R, c >> 16, (c >> 8) & 255, c & 255, 255);
     SDL_Rect r{x, y, w, h}; SDL_RenderDrawRect(R, &r);
+}
+// a rectangle shaded from colour a to colour b (top to bottom, or left to right), with alpha
+// (0xAARRGGBB; alpha 0 in both = opaque)
+static void grad(float x, float y, float w, float h, uint32_t a, uint32_t b, bool horizontal = false) {
+    auto col = [](uint32_t c, bool opaque) {
+        return SDL_Color{ (uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c, opaque ? (uint8_t)255 : (uint8_t)(c >> 24) };
+    };
+    const bool opaque = (a >> 24) == 0 && (b >> 24) == 0;
+    SDL_Color ca = col(a, opaque), cb = col(b, opaque);
+    SDL_Vertex v[4] = {
+        { { x, y },         ca, { 0, 0 } },
+        { { x + w, y },     horizontal ? cb : ca, { 0, 0 } },
+        { { x + w, y + h }, cb, { 0, 0 } },
+        { { x, y + h },     horizontal ? ca : cb, { 0, 0 } },
+    };
+    const int idx[6] = { 0, 1, 2, 0, 2, 3 };
+    if (!opaque) SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_BLEND);
+    SDL_RenderGeometry(R, nullptr, v, 4, idx, 6);
+    if (!opaque) SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_NONE);
 }
 static void glyph(int x, int y, unsigned char ch, int s, uint32_t c, bool dots = false) {
     if (ch > 127) ch = '?';
@@ -83,30 +118,57 @@ static const int KEYS = 61, KB_X = 176, KB_Y = 412, KB_W = 1206, KB_H = 182;
 static bool is_black(int k) { int n = k % 12; return n == 1 || n == 3 || n == 6 || n == 8 || n == 10; }
 static int white_index(int k) { static const int wi[12] = {0,0,1,1,2,3,3,4,4,5,5,6}; return (k / 12) * 7 + wi[k % 12]; }
 static const int WHITE = 36;
+// The keys are laid out on the screen's own pixels (the window is usually scaled): every white key
+// is the same number of pixels wide with the same gap after it, every black key the same width and
+// centred on the gap between its two white keys. kb_sx / kb_vx: the renderer's scale and viewport
+// offset, set before the keys are drawn (and used by the hit test, so both always agree).
+static float kb_sx = 1.0f, kb_vx = 0.0f;
+static SDL_FRect key_rectf(int k) {
+    const float sx = kb_sx > 0 ? kb_sx : 1.0f;
+    const int pitch = std::max(4, (int)std::floor(KB_W * sx / WHITE));          // (screen pixels)
+    const int gap = std::max(1, (int)std::lround(sx));
+    const int x0 = (int)std::lround((KB_X + kb_vx) * sx + (KB_W * sx - pitch * WHITE) / 2.0f);
+    auto lg = [sx](float px) { return px / sx - kb_vx; };                         // screen -> window units
+    if (!is_black(k)) {
+        const int xp = x0 + white_index(k) * pitch;
+        return SDL_FRect{ lg((float)xp), (float)KB_Y, (pitch - gap) / sx, (float)KB_H };
+    }
+    int bw = (int)std::lround(pitch * 0.64);
+    if ((bw - gap) % 2) bw++;                                                    // (so that it sits exactly centred on the gap)
+    const int xp = x0 + (white_index(k) + 1) * pitch - gap - (bw - gap) / 2;
+    return SDL_FRect{ lg((float)xp), (float)KB_Y, bw / sx, KB_H * 62 / 100.0f };
+}
 static SDL_Rect key_rect(int k) {
-    double ww = (double)KB_W / WHITE;
-    if (!is_black(k)) return SDL_Rect{KB_X + (int)(white_index(k) * ww), KB_Y, (int)ww - 1, KB_H};
-    int x = KB_X + (int)((white_index(k) + 1) * ww - ww * 0.32);
-    return SDL_Rect{x, KB_Y, (int)(ww * 0.64), KB_H * 62 / 100};
+    SDL_FRect f = key_rectf(k);
+    return SDL_Rect{ (int)std::lround(f.x), (int)f.y, (int)std::lround(f.w), (int)f.h };
 }
 static int key_at(int x, int y) {
     for (int pass = 0; pass < 2; pass++)
         for (int k = 0; k < KEYS; k++) {
             if (is_black(k) != (pass == 0)) continue;
-            SDL_Rect r = key_rect(k);
+            SDL_FRect r = key_rectf(k);
+            if (pass == 1) { r.w += (kb_sx > 0 ? 1.0f / kb_sx : 1.0f) * std::max(1.0f, std::round(kb_sx)); }   // (the gap counts as the key to its left)
             if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return k;
         }
     return -1;
 }
+static void fillf(float x, float y, float w, float h, uint32_t c) {
+    SDL_SetRenderDrawColor(R, c >> 16, (c >> 8) & 255, c & 255, 255);
+    SDL_FRect r{ x, y, w, h }; SDL_RenderFillRectF(R, &r);
+}
 
 // ------------------------------------------------------------------ analog controls
+// left of the keys, as on the keyboard models: the two Patch Select buttons on top, the pitch and
+// mod wheels under them, each in its slot
+static const int WHEEL_X[2] = { 50, 102 }, WHEEL_Y = 467, WHEEL_W = 24, WHEEL_H = 106;
 // value 0..1 mapped onto the 10-bit A/D channel of the controller
+static const int DATA_TOP = 720;       // (the OS reaches the top of a 0..99 parameter at ~680 with the reference at 800)
 struct Ctl { int ch; const char *label; float x, y, w, h; bool vertical; bool spring; double val; bool on_rack; };
 static std::vector<Ctl> make_controls(const RackUI &rack) {
     RackUI::Slider v = rack.volume_slider(), d = rack.data_slider();
     return {
-        { Asr10::AN_PITCH,  "PITCH", 26,  KB_Y, 52, KB_H - 64, true,  true,  0.5, false },
-        { Asr10::AN_MOD,    "MOD",   96,  KB_Y, 52, KB_H - 64, true,  false, 0.0, false },
+        { Asr10::AN_PITCH,  "Pitch", (float)WHEEL_X[0], (float)WHEEL_Y, (float)WHEEL_W, (float)WHEEL_H, true,  true,  0.5, false },
+        { Asr10::AN_MOD,    "Mod",   (float)WHEEL_X[1], (float)WHEEL_Y, (float)WHEEL_W, (float)WHEEL_H, true,  false, 0.0, false },
         { Asr10::AN_DATA,   "DATA ENTRY", d.x, d.y, d.w, d.h, true, false, 0.5, true },
         { Asr10::AN_VOLUME, "VOLUME",     v.x, v.y, v.w, v.h, true, false, 0.98, true },
     };
@@ -116,7 +178,10 @@ static uint16_t ctl_raw(const Ctl &c) {
     if (c.ch == Asr10::AN_VOLUME) return (uint16_t)(v * 1000);     // reference = 800, OS clamps at 127
     // A real Data Entry slider never reads exactly 0 at the bottom. The OS treats a reading of 0
     // as a moving slider and keeps forcing the value to the minimum, which locked the arrows.
-    if (c.ch == Asr10::AN_DATA) return (uint16_t)(8 + v * (1023 - 8));
+    // the Data Entry slider: the OS scales it against the reference (channel 7, 800) and reaches the
+    // top of its scale at about 0.85 x the reference; the travel goes a little past it (the OS
+    // averages the readings: stopping right at it gave 97 of 99, not always the same)
+    if (c.ch == Asr10::AN_DATA) return (uint16_t)(8 + v * (DATA_TOP - 8));
     return (uint16_t)(v * 1023);
 }
 static bool ctl_hit(const Ctl &c, int x, int y) {      // the knob overhangs the travel a little
@@ -127,6 +192,52 @@ static void ctl_from_mouse(Ctl &c, int x, int y) {
     c.val = c.vertical ? 1.0 - (double)(y - c.y) / c.h : (double)(x - c.x) / c.w;
     if (c.val < 0) c.val = 0; if (c.val > 1) c.val = 1;
 }
+
+// ------------------------------------------------------------------ MIDI in, shown on the screen
+// The bytes from the MIDI input go to the machine as they are; this follows them too, so that the
+// keyboard, the wheels and the Patch Select buttons in the window move with what is played on a
+// MIDI keyboard (notes on any channel, pitch bend, controller 1 = mod wheel, controller 70 =
+// Patch Select: 0x40 left, 0x20 right, as the ASR-10 sends them). Written by the emulation
+// thread, read by the drawing.
+struct MidiView {
+    std::atomic<uint16_t> note[KEYS];             // one bit per channel holding the key (notes 36..96)
+    std::atomic<int> bend{8192}, mod{0}, patch{0};
+    std::atomic<uint32_t> bend_seq{0}, mod_seq{0};
+    uint8_t status = 0, d0 = 0; int need = 0, got = 0; bool sysex = false;
+    MidiView() { for (auto &n : note) n.store(0); }
+    void clear_channel(int ch) { for (auto &n : note) n.fetch_and((uint16_t)~(1u << ch)); }
+    void message(uint8_t st, uint8_t a, uint8_t b) {
+        const int ch = st & 15;
+        switch (st & 0xf0) {
+        case 0x90: if (b) { if (a >= 36 && a < 36 + KEYS) note[a - 36].fetch_or((uint16_t)(1u << ch)); break; }
+                   [[fallthrough]];
+        case 0x80: if (a >= 36 && a < 36 + KEYS) note[a - 36].fetch_and((uint16_t)~(1u << ch)); break;
+        case 0xe0: bend.store(a | (b << 7)); bend_seq++; break;
+        case 0xb0:
+            if (a == 1) { mod.store(b); mod_seq++; }
+            else if (a == 70) patch.store(b);
+            else if (a == 121) { bend.store(8192); bend_seq++; mod.store(0); mod_seq++; }
+            else if (a == 120 || a == 123) clear_channel(ch);
+            break;
+        }
+    }
+    void byte(uint8_t x) {
+        if (x >= 0xf8) return;                                    // realtime: running status kept
+        if (x == 0xf0) { sysex = true; status = 0; return; }
+        if (x >= 0xf1) { sysex = false; status = 0; return; }     // other system messages (and F7)
+        if (x & 0x80) {
+            sysex = false; status = x; got = 0;
+            need = ((x & 0xf0) == 0xc0 || (x & 0xf0) == 0xd0) ? 1 : 2;
+            return;
+        }
+        if (sysex || !status) return;
+        if (got == 0) d0 = x;
+        if (++got < need) return;
+        got = 0;
+        message(status, d0, need == 2 ? x : 0);
+    }
+};
+static MidiView midi_view;
 
 // ------------------------------------------------------------------ audio ring buffer
 // Single producer (emulation thread) / single consumer (audio callback). One frame = 8 floats:
@@ -189,6 +300,9 @@ struct MidiPorts {
         try {
             if (!inn.empty()) {
                 std::unique_ptr<RtMidiIn> p(new RtMidiIn());
+                // SysEx dumps: bigger and more input buffers (Windows: 4 x 1 KB by default;
+                // bytes are lost when a sender goes faster than they are handed back)
+                p->setBufferSize(65536, 16);
                 for (unsigned i = 0; i < p->getPortCount(); i++) if (p->getPortName(i) == inn) {
                     p->openPort(i, "ASR-10 in");
                     p->ignoreTypes(false, true, true);   // keep SysEx, drop timing clock and active sensing
@@ -264,20 +378,8 @@ extern "C" __declspec(dllimport) unsigned long __stdcall GetConsoleProcessList(u
 extern "C" __declspec(dllimport) int __stdcall FreeConsole(void);
 #endif
 
-// first disk image in dir: os353.img if present, otherwise the first disk image (.img, .ede, .eda, .hfe; alphabetically)
-static std::string find_disk(const std::string &dir) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    if (fs::exists(dir + "/os353.img", ec)) return dir + "/os353.img";
-    std::vector<std::string> imgs;
-    for (auto &e : fs::directory_iterator(dir, ec)) {
-        std::string ext = e.path().extension().string();
-        for (auto &c : ext) c = (char)tolower((unsigned char)c);
-        if (hfe::is_floppy_image_ext(ext) && e.is_regular_file(ec)) imgs.push_back(e.path().string());
-    }
-    std::sort(imgs.begin(), imgs.end());
-    return imgs.empty() ? "" : imgs[0];
-}
+// the OS disk image of a folder: see os_disk.h
+static std::string find_disk(const std::string &dir) { return find_os_disk(dir); }
 
 static void fatal(const std::string &msg) {
     fprintf(stderr, "%s\n", msg.c_str());
@@ -285,7 +387,13 @@ static void fatal(const std::string &msg) {
 }
 
 int main(int argc, char **argv) {
+    bool safe_mode_arg = false;
 #ifdef _WIN32
+    // the window drawn at the monitor's real pixels: without this, Windows draws it at 96 dpi and
+    // stretches the picture (blurred) on monitors set to 125 %, 150 %...; window sizes stay in
+    // scaled units (as before), the renderer gets the real pixels
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_SCALING, "1");
     {   // started by double-click: the console window belongs to us alone, so hide it
         unsigned long pids[2];
         if (GetConsoleProcessList(pids, 2) == 1) FreeConsole();
@@ -301,14 +409,23 @@ int main(int argc, char **argv) {
     std::string input_wav_path; double input_wav_at = -1;
     std::string force_display, force_boot;
     double shot_at = -1, quit_at = -1; std::string shot_path;   // testing aids
-    bool open_opts_at_start = false;
+    bool open_opts_at_start = false, open_oex_at_start = false, open_scsi_at_start = false;
+    std::string open_floppy_at_start;   // (testing aid: --open-floppy <folder>)
+    std::string open_scsi_lib_at_start;   // (testing aid: --open-scsi-library <folder>)
+    std::vector<std::array<double, 3>> test_clicks;   // (testing aid: --click t:x:y, a left click in window units at emulated time t)
+    int create_at_start = 0;                                      // (testing aids)
     std::vector<std::pair<double,int>> auto_buttons;
+    bool want_export_t = false;
+    double export_at = -1; std::string export_dir;      // (testing aid: File > Export Samples to WAV at a time)
+    double mslide_t0 = -1, mslide_t1 = 0;          // (testing aid: the mouse drags the Data Entry slider, wall time)
+    double slide_t0 = -1, slide_t1 = 0, slide_v0 = 0, slide_v1 = 1;   // (testing aid: Data Entry slider moved in wall time)
     std::string record_dir;
     std::vector<std::pair<double, std::string>> timed_inserts;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
-        if (a == "--disk") disk = next();
+        if (a == "--safe-mode") safe_mode_arg = true;   // audio and MIDI settings back to the defaults
+        else if (a == "--disk") disk = next();
         else if (a == "--lo") { lo = next(); lo_set = true; }
         else if (a == "--hi") { hi = next(); hi_set = true; }
         else if (a == "--roms") rom_dir = next();
@@ -334,6 +451,15 @@ int main(int argc, char **argv) {
         else if (a == "--insert") { std::string v = next(); size_t c = v.find(':'); if (c != std::string::npos) timed_inserts.push_back({ atof(v.substr(0, c).c_str()), v.substr(c + 1) }); }   // test: T:image
         else if (a == "--record-wav") record_dir = next();   // arm File > Record Song to WAV with this folder
         else if (a == "--open-options") open_opts_at_start = true;
+        else if (a == "--open-oex") open_oex_at_start = true;            // (testing aid)
+        else if (a == "--open-scsi-drives") open_scsi_at_start = true;   // (testing aid)
+        else if (a == "--open-floppy" && i + 1 < argc) open_floppy_at_start = argv[++i];   // (testing aid)
+        else if (a == "--open-scsi-library" && i + 1 < argc) open_scsi_lib_at_start = argv[++i];   // (testing aid)
+        else if (a == "--click") { double t, x, y; if (sscanf(next().c_str(), "%lf:%lf:%lf", &t, &x, &y) == 3) test_clicks.push_back({ t, x, y }); }
+        else if (a == "--create-drive") create_at_start = atoi(next().c_str());   // (testing aid) MB
+        else if (a == "--export-at") { std::string v = next(); size_t c = v.find(':'); if (c != std::string::npos) { export_at = atof(v.substr(0, c).c_str()); export_dir = v.substr(c + 1); } }   // (testing aid) T:folder
+        else if (a == "--mouse-slide") { sscanf(next().c_str(), "%lf:%lf", &mslide_t0, &mslide_t1); }
+        else if (a == "--slide") { sscanf(next().c_str(), "%lf:%lf:%lf:%lf", &slide_t0, &slide_t1, &slide_v0, &slide_v1); }   // (testing aid) wall s:s:0..1:0..1
         else if (a == "--press") { double t; int i; if (sscanf(next().c_str(), "%lf:%d", &t, &i) == 2) auto_buttons.push_back({t, i}); }
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else if (a.size() > 4 && a[0] != '-') {      // bare image path: floppy, or SCSI if it is big
@@ -394,8 +520,8 @@ int main(int argc, char **argv) {
         for (auto &d : rom_dirs) show(d);
         std::string where;
         for (auto &l : shown) where += "\n  " + l;
-        std::string msg = "ASR-10 ROM not found.\n\nThe ROM files (asr_lo.bin + asr_hi.bin or asr-648c-lo-1.5b.bin + asr-65e0-hi-1.5b.bin) were looked for in:" + where;
-        if (!not_there.empty()) msg += "\n\nThey are not in the chosen folder either:\n  " + not_there;
+        std::string msg = "ASR-10 ROM not found (or not valid).\n\nThe ROM files (asr_lo.bin + asr_hi.bin or asr-648c-lo-1.5b.bin + asr-65e0-hi-1.5b.bin) were looked for in:" + where;
+        if (!not_there.empty()) msg += "\n\nThey are not in the chosen folder either (or are not valid ASR-10 ROMs - 128 KB each):\n  " + not_there;
         msg += "\n\nPut them in a \"roms\" folder next to the program, or choose the folder that holds them.";
         SDL_Init(SDL_INIT_VIDEO);
         const SDL_MessageBoxButtonData btns[] = {
@@ -444,7 +570,10 @@ int main(int argc, char **argv) {
             namespace fs = std::filesystem;
             std::error_code ec;
             fs::path dst = fs::path(pref_dir) / fs::path(os_disk).filename();
-            if (!fs::exists(dst, ec)) fs::copy_file(os_disk, dst, ec);
+            // (copied again when the image in the bundle is not the one copied before: another size or newer)
+            const bool stale = fs::exists(dst, ec) && (fs::file_size(dst, ec) != fs::file_size(os_disk, ec) ||
+                                                       fs::last_write_time(os_disk, ec) > fs::last_write_time(dst, ec));
+            if (!fs::exists(dst, ec) || stale) fs::copy_file(os_disk, dst, fs::copy_options::overwrite_existing, ec);
             if (fs::exists(dst, ec)) os_disk = dst.string();
         }
 #endif
@@ -494,12 +623,26 @@ int main(int argc, char **argv) {
 
     // ---------------------------------------------------------------- settings
     Settings cfg;
+    SafeStart safe;
+    std::string safe_note;
     {
         std::string dir;
         if (char *pp = SDL_GetPrefPath("Ensoniq", "ASR10emu")) { dir = pp; SDL_free(pp); }
         cfg.load(dir + "asr10.cfg");
         cfg.path = dir + "asr10.cfg";
+        safe.init(dir);
     }
+    // safe start: the last start or Options > Apply crashed or hung while opening the audio or MIDI
+    // devices (or --safe-mode): their settings go back to the defaults before anything opens
+    if (safe_mode_arg || safe.previous_failed()) {
+        SafeStart::keep_copy(cfg.path);
+        cfg.reset_audio_midi();
+        cfg.save();
+        safe_note = safe_mode_arg ? "Safe mode: the audio and MIDI settings are back to the defaults (Options to choose them again)"
+                                  : "The last start did not finish opening the audio / MIDI devices: their settings are back to the defaults (Options to choose them again)";
+        fprintf(stderr, "%s\n", safe_note.c_str());
+    }
+    safe.arm("start", SDL_GetTicks());
     m.di10 = cfg.di10();                            // DI-10 Digital I/O board (the OS looks for it at start)
     // record the program's folder: the VST3 plug-in looks for the ROMs, the OS disk and the
     // "scsi" folder there too, so that both use the same files. When the ROMs came from a roms
@@ -525,6 +668,21 @@ int main(int argc, char **argv) {
         return default_scsi_dir();
     };
     if (scsi_from_cfg) { std::string d = scsi_dir_of(cfg); if (!d.empty()) printf("%s", m.scsi.attach_dir(d).c_str()); }
+    // the drives mounted from SCSI > Drive Library (asr10.cfg scsi_mount0..7): over what the folder gave
+    auto apply_saved_mounts = [&]() {
+        for (int i = 0; i < 8; i++) {
+            if (i == 3) continue;                          // (the ASR-10 itself)
+            const std::string &p = cfg.scsi_mount[i];
+            if (p.empty()) continue;
+            if (p == "-") { m.scsi.dev[i].reset(); continue; }
+            ScsiDrive d;
+            if (!scsi_drive_read(p, d)) continue;
+            { auto t = cfg.scsi_type.find(p); scsi_set_type(d, t == cfg.scsi_type.end() ? -1 : t->second); }
+            for (int j = 0; j < 8; j++) if (j != i && m.scsi.dev[j] && m.scsi.dev[j]->path == p) m.scsi.dev[j].reset();
+            if (m.scsi.attach(i, p, d.type, d.block_size)) printf("SCSI ID %d: %s\n", i, m.scsi.dev[i]->describe().c_str());
+        }
+    };
+    if (scsi_from_cfg) apply_saved_mounts();
 
     // ---------------------------------------------------------------- MIDI
     MidiPorts midi;
@@ -548,9 +706,13 @@ int main(int argc, char **argv) {
     m.midi_out = [&](uint8_t b) {
         if (b >= 0xf8) { std::vector<unsigned char> v{b}; midi.send(v); return; }   // realtime
         if (out_need == -1) {                       // inside SysEx
-            out_msg.push_back(b);
-            if (b == 0xf7) { midi.send(out_msg); out_msg.clear(); out_need = 0; }
-            return;
+            if ((b & 0x80) && b != 0xf7) {          // a status byte ends it too (without F7)
+                out_msg.push_back(0xf7); midi.send(out_msg); out_msg.clear(); out_need = 0;
+            } else {
+                out_msg.push_back(b);
+                if (b == 0xf7) { midi.send(out_msg); out_msg.clear(); out_need = 0; }
+                return;
+            }
         }
         if (b & 0x80) {
             out_msg.assign(1, b);
@@ -607,6 +769,24 @@ int main(int argc, char **argv) {
     vfd.set_lcd(force_display.empty() ? cfg.lcd : force_display == "lcd");
     RackUI rack((float)W);
     if (!rack.init(R)) { fprintf(stderr, "panel textures: %s\n", SDL_GetError()); return 1; }
+    // display colour: the VFD segments and the panel's blue legends (View > Colour)
+    auto apply_colour = [&]() {
+        const DisplayColour &dc = display_colour(cfg.colour);
+        vfd.set_colour(dc.vfd);
+        rack.set_accent(dc.accent);
+    };
+    apply_colour();
+    // the user's own pictures over the panel (faceplate/logos.png), if there are any
+    Faceplate faceplate, oex_face;
+    {
+        namespace fs = std::filesystem;
+        std::vector<std::string> fp;
+        if (!cfg.app_dir.empty()) fp.push_back((fs::u8path(cfg.app_dir) / "faceplate" / "logos.png").u8string());
+        if (!cfg.path.empty()) fp.push_back((fs::u8path(cfg.path).parent_path() / "faceplate" / "logos.png").u8string());
+        faceplate.set_paths(fp);
+        for (auto &p : fp) p = (fs::u8path(p).parent_path() / "oex.png").u8string();
+        oex_face.set_paths(fp);
+    }
     UiText ui;
     if (!ui.init(R)) { fprintf(stderr, "font textures: %s\n", SDL_GetError()); return 1; }
     SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
@@ -641,6 +821,11 @@ int main(int argc, char **argv) {
     // fast disk access: while a file loads / saves the machine runs flat out and its sound is dropped
     std::atomic<bool> fast_disk{cfg.fast_disk}, turbo{false};
     std::atomic<int> turbo_quiet{0};                // the output is allowed to run dry (no underrun count)
+    // no fast disk access while a slider or wheel is in the hand (and shortly after): browsing the
+    // files with the Data Entry slider reads the disk, and the OS must see the slider move at the
+    // machine's own pace, as with the arrows (Asr10::disk_busy)
+    std::atomic<bool> ctl_in_hand{false};
+    std::atomic<uint32_t> ctl_touch_t{0};
     std::atomic<int> route_main{0}, route_aux[3], in_rel_l{0}, in_rel_r{1};
     std::atomic<int> route_dig{-1}, in_rel_dig{-1};   // DI-10: S/PDIF output pair, input pair (first channel)
     for (auto &a : route_aux) a = -1;
@@ -712,11 +897,11 @@ int main(int argc, char **argv) {
     auto step = [&]() {
         {
             std::lock_guard<std::mutex> g(midi.qmx);
-            while (!midi.q.empty()) { m.midi_in(midi.q.front()); midi.q.pop_front(); }
+            while (!midi.q.empty()) { m.midi_in(midi.q.front()); midi_view.byte(midi.q.front()); midi.q.pop_front(); }
         }
         feed_wav();
         m.run(slice);
-        const bool fast = fast_disk && m.disk_busy();
+        const bool fast = fast_disk && m.disk_busy() && !ctl_in_hand && SDL_GetTicks() - ctl_touch_t > 500;
         turbo = fast;
         if (fast) turbo_quiet = 100;                    // (and for ~100 ms of output after it)
         else if (turbo_quiet > 0) turbo_quiet--;
@@ -818,7 +1003,6 @@ int main(int argc, char **argv) {
         if (aio.in_channels() == 2 && cfg.audio_api == "sdl") { in_rel_l = 0; in_rel_r = 1; }
         cur_rate = ok ? aio.rate() : 48000;
         m.out_rate = cur_rate;
-        m.dac.set_model(cfg.dac_tda ? DacOut::TDA1541A : DacOut::IDEAL);
         unsigned buf = ok ? aio.buffer() : 256;
         target_frames = std::max(2 * buf, (unsigned)(cur_rate * 0.006)) + 32;   // ~6 ms ahead of the device
         underruns = 0;
@@ -835,6 +1019,8 @@ int main(int argc, char **argv) {
     // ---------------------------------------------------------------- options page
     struct OptRow { std::string label; std::vector<std::string> items; int sel = 0; };
     bool opts_open = false;
+    bool oex_apply = false;         // a choice was made on the OEX page: apply it
+    bool oex_mode = false;          // the options machinery showing the OEX-6sr page (menu OEX) instead
     int drop_row = -1, drop_hover = -1, drop_top = 0;   // open drop-down list of the options page
     int opt_cur = 0;
     std::vector<OptRow> rows;
@@ -842,7 +1028,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> midi_ins, midi_outs;
     NativeMenu nmenu;
     std::string opt_msg, scsi_note;
-    enum { O_API, O_OUT, O_RATE, O_BUF, O_MAIN, O_AUX1, O_AUX2, O_AUX3, O_DOUT, O_IN, O_INL, O_INR, O_DIN, O_MIDIIN, O_MIDIOUT, O_SCSI, O_NEWSIZE, O_NEWMAKE, O_BOOT, O_DISPLAY, O_DAC, O_FAST, O_N };
+    enum { O_API, O_OUT, O_RATE, O_BUF, O_MAIN, O_AUX1, O_AUX2, O_AUX3, O_DOUT, O_IN, O_INL, O_INR, O_DIN, O_MIDIIN, O_MIDIOUT, O_SCSI, O_NEWSIZE, O_NEWMAKE, O_BOOT, O_DISPLAY, O_FAST, O_FLOPDIR, O_LIBDIR, O_LABDIR, O_N };
     static const unsigned BUFS[] = { 32, 64, 128, 256, 512, 1024, 2048 };
     auto out_dev_info = [&](const Settings &st) -> AudioDevice {
         for (auto &d : devices_of(st.audio_api)) if (d.outputs > 0 && (d.name == st.audio_out || (st.audio_out.empty() && d.default_out))) return d;
@@ -860,7 +1046,8 @@ int main(int argc, char **argv) {
     int new_mb = 500;
     auto new_drive_folder = [&]() -> std::string {   // the folder chosen in the page, or the default one
         std::error_code ec;
-        if (!edit.scsi_dir.empty() && std::filesystem::is_directory(std::filesystem::u8path(edit.scsi_dir), ec)) return edit.scsi_dir;
+        const std::string &sd = opts_open ? edit.scsi_dir : cfg.scsi_dir;
+        if (!sd.empty() && std::filesystem::is_directory(std::filesystem::u8path(sd), ec)) return sd;
         return default_scsi_dir();
     };
     auto new_drive_id = [&]() -> int {               // first SCSI ID with no image in the folder and no device
@@ -881,28 +1068,84 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 7; i++) if (!used[i] && !m.scsi.dev[i]) return i;
         return -1;
     };
-    auto create_drive = [&]() {
+    // ---- a new formatted drive is written in the background, with a progress window
+    //      (SCSI > Create Formatted Drive, or New drive on the options page)
+    struct DriveJob {
+        std::thread th;
+        std::atomic<double> progress{0};
+        std::atomic<int> state{0};          // 0 nothing, 1 writing, 2 done, 3 failed
+        std::atomic<bool> cancel{false};
+        std::string path, name, result;     // result: the error (state 3) or the closing message
+        int id = -1; unsigned mb = 0;
+        bool open = false, finished = false;
+    } job;
+    auto create_drive = [&](unsigned mb) {
         namespace fs = std::filesystem;
+        if (job.open) return;
+        if (job.th.joinable()) job.th.join();
+        job.open = true; job.finished = false; job.cancel = false; job.progress = 0; job.mb = mb;
+        job.result.clear(); job.path.clear(); job.id = -1;
+        job.name = mb % 1024 == 0 ? std::to_string(mb / 1024) + " GB" : std::to_string(mb) + " MB";
         std::error_code ec;
         std::string dir = new_drive_folder();
         if (dir.empty()) {                           // no folder yet: make "scsi" in the settings folder
             dir = (pref_dir.empty() ? std::string("") : pref_dir) + "scsi";
             fs::create_directories(fs::u8path(dir), ec);
-            if (ec) { opt_msg = "Cannot create the folder " + dir; return; }
+            if (ec) { job.result = "Cannot create the folder " + dir + ": " + ec.message(); job.state = 3; return; }
         }
         int id = new_drive_id();
-        if (id < 0) { opt_msg = "No free SCSI ID (0-6) in " + dir; return; }
-        std::string path = (fs::u8path(dir) / ("HD" + std::to_string(id) + ".img")).u8string();
-        std::string err = efe::make_scsi_image(path, (unsigned)new_mb, true, "DISK00" + std::to_string(id));
-        if (!err.empty()) { opt_msg = err; return; }
-        {
-            std::lock_guard<std::mutex> g(mmx);
-            m.scsi.attach(id, path, ScsiDevice::HD);
-        }
-        opt_msg.clear();
-        scsi_note = "Created " + path + " (" + std::to_string(new_mb) + " MB, SCSI ID " + std::to_string(id) +
-                    "). Restart the ASR-10 to use it";
+        if (id < 0) { job.result = "No free SCSI ID (0-6): every ID has a drive or an image in " + dir; job.state = 3; return; }
+        job.id = id;
+        job.path = (fs::u8path(dir) / ("HD" + std::to_string(id) + ".img")).u8string();
+        const std::string path = job.path, label = "DISK00" + std::to_string(id);
+        job.state = 1;
+        job.th = std::thread([&job, path, mb, label]() {
+            std::string err = efe::make_scsi_image(path, mb, true, label,
+                                                   [&job](double p) { job.progress = p; return !job.cancel.load(); });
+            job.result = err;
+            job.state = err.empty() ? 2 : 3;
+        });
     };
+    // ---- SCSI > Drives and Physical Drives: the bus, and the computer's own drives
+    struct PhysScan {
+        std::thread th;
+        std::mutex mx;
+        std::vector<RawDisk::Info> list;
+        std::atomic<bool> busy{false};
+        bool open = false;
+        std::atomic<bool> scanned{false};
+        std::string msg; bool msg_err = false;
+    } phys;
+    // Floppy page (menu Floppy): the disk images of a folder as floppy disks
+    FloppyPage fpage;
+    bool floppy_open = false;
+    // SCSI page (SCSI > Drive Library): the drive images of a folder, mounted on the chosen IDs
+    ScsiPage spage;
+    spage.set_types(cfg.scsi_type);
+    fpage.set_labels_folder(cfg.labels_dir);
+    spage.set_labels_folder(cfg.labels_dir);
+    bool scsi_open = false;
+    int mouse_x = 0, mouse_y = 0;     // (window units, for the page's hover effects)
+    auto phys_rescan = [&]() {
+        if (phys.busy) return;
+        if (phys.th.joinable()) phys.th.join();
+        phys.busy = true;
+        phys.th = std::thread([&phys]() {
+            auto l = RawDisk::scan();
+            { std::lock_guard<std::mutex> g(phys.mx); phys.list = std::move(l); }
+            phys.scanned = true;
+            phys.busy = false;
+        });
+    };
+    auto free_scsi_id = [&]() -> int { for (int i = 0; i < 7; i++) if (i != 3 && !m.scsi.dev[i]) return i; return -1; };
+    // window geometry: drives list (PB*), progress window (JB*)
+    const int PBX = 190, PBY = 36, PBW = 1020, PBH = 540, PROWS = 7, PY0 = PBY + 292, PROW_H = 28;
+    const int JBX = 390, JBY = 110, JBW = 620, JBH = 190;
+    auto bus_btn = [&](int i) { return SDL_Rect{ PBX + PBW - 136, PBY + 66 + i * 23, 100, 19 }; };
+    auto phys_btn = [&](int j) { return SDL_Rect{ PBX + PBW - 136, PY0 + j * PROW_H + 3, 100, 21 }; };
+    const SDL_Rect btn_rescan{ PBX + PBW - 256, PBY + PBH - 42, 100, 26 }, btn_pclose{ PBX + PBW - 136, PBY + PBH - 42, 100, 26 };
+    const SDL_Rect btn_job{ JBX + JBW - 136, JBY + JBH - 44, 100, 26 };
+    int phys_top = 0;
     auto build_rows = [&]() {
         rows.assign(O_N, OptRow{});
         auto &r = rows;
@@ -974,17 +1217,24 @@ int main(int argc, char **argv) {
             if (mb == new_mb) r[O_NEWSIZE].sel = (int)r[O_NEWSIZE].items.size() - 1;
         }
         r[O_DISPLAY].label = "Screen type";
-        r[O_DISPLAY].items = { "VFD (original, cyan)", "LCD (purple backlight)" };
+        r[O_DISPLAY].items = { "VFD (original)", "LCD" };
         r[O_DISPLAY].sel = edit.lcd ? 1 : 0;
-        r[O_DAC].label = "D/A converters";
-        r[O_DAC].items = { "TDA1541A (as the ASR-10)", "Ideal (perfect converter)" };
-        r[O_DAC].sel = edit.dac_tda ? 0 : 1;
         r[O_FAST].label = "Loading / saving";
         r[O_FAST].items = { "Fast: full speed, no sound meanwhile", "Real speed (as the ASR-10)" };
         r[O_FAST].sel = edit.fast_disk ? 0 : 1;
         r[O_BOOT].label = "Boot from";
         r[O_BOOT].items = { "Floppy: the OS disk image", "SCSI drive (no floppy at start)" };
         r[O_BOOT].sel = edit.boot_scsi ? 1 : 0;
+        // folders: the Floppy page's disk images, the Drive Library's drive images, pictures of labels / covers
+        auto folder_row = [&](int row, const char *label, const char *none, const std::string &v) {
+            r[row].label = label;
+            r[row].items.push_back(none);
+            if (!v.empty()) { r[row].items.push_back(v); r[row].sel = 1; }
+            r[row].items.push_back("Choose folder...");
+        };
+        folder_row(O_FLOPDIR, "Floppy disk images", "(not chosen)", edit.floppy_dir);
+        folder_row(O_LIBDIR, "SCSI drive images", "the SCSI drives folder", edit.scsi_library);
+        folder_row(O_LABDIR, "Label pictures / CD covers", "next to the images only", edit.labels_dir);
         r[O_NEWMAKE].label = "New drive";
         int id = new_drive_id();
         r[O_NEWMAKE].items.push_back(id < 0 ? "No free SCSI ID in the folder" : "Create HD" + std::to_string(id) + ".img (formatted)");
@@ -1009,10 +1259,19 @@ int main(int argc, char **argv) {
         case O_MIDIIN: edit.midi_in = x.sel == 0 ? "" : v; edit.midi_in_set = true; break;
         case O_MIDIOUT: edit.midi_out = x.sel == 0 ? "" : v; break;
         case O_DISPLAY: edit.lcd = x.sel == 1; break;
-        case O_DAC: edit.dac_tda = x.sel == 0; break;
         case O_BOOT: edit.boot_scsi = x.sel == 1; break;
         case O_FAST: edit.fast_disk = x.sel == 0; break;
         case O_NEWSIZE: new_mb = NEW_SIZES[std::clamp(x.sel, 0, (int)NEW_SIZES.size() - 1)]; break;
+        case O_FLOPDIR: case O_LIBDIR: case O_LABDIR: {
+            std::string &v = row == O_FLOPDIR ? edit.floppy_dir : row == O_LIBDIR ? edit.scsi_library : edit.labels_dir;
+            if (x.sel == 0) v.clear();
+            else if (x.sel == (int)x.items.size() - 1) {      // "Choose folder..."
+                std::string d = nmenu.choose_folder_dialog(row == O_FLOPDIR ? "Floppy disk images folder" : row == O_LIBDIR ? "SCSI drive images folder"
+                                                                            : "Folder of label pictures and CD covers");
+                if (!d.empty()) v = d;
+            }
+            break;
+        }
         case O_SCSI:
             if (x.sel == 0) edit.scsi_dir.clear();
             else if (x.sel == (int)x.items.size() - 1) {      // "Choose folder..."
@@ -1025,6 +1284,7 @@ int main(int argc, char **argv) {
             break;
         }
         build_rows();
+        if (oex_mode) oex_apply = true;        // (the OEX page has no Apply button: done after the events)
     };
     auto open_options = [&]() {
         for (auto it = dev_cache.begin(); it != dev_cache.end(); ) {
@@ -1034,16 +1294,21 @@ int main(int argc, char **argv) {
         edit = cfg;
         midi_ins = midi.in_ports(); midi_outs = midi.out_ports();
         build_rows();
+        scsi_open = floppy_open = false;                // (one page at a time; the caller lays the window out)
         opts_open = true;
         drop_row = -1;
+        oex_mode = false; opt_cur = O_API;
     };
+    auto open_oex = [&]() { open_options(); oex_mode = true; opt_cur = O_AUX1; };
     auto apply_options = [&]() {           // call with mmx NOT held
+        safe.arm("Options > Apply", SDL_GetTicks());   // (a driver that crashes with the new settings)
         bool scsi_changed = edit.scsi_dir != cfg.scsi_dir;
         bool boot_changed = edit.boot_scsi != cfg.boot_scsi;
         bool di10_changed = edit.di10() != cfg.di10();
         cfg = edit;
         cfg.midi_in_set = true;
         vfd.set_lcd(cfg.lcd);
+        nmenu.set_display(cfg.lcd, cfg.colour);
         {
             std::lock_guard<std::mutex> g(mmx);
             apply_audio();
@@ -1051,6 +1316,7 @@ int main(int argc, char **argv) {
                 for (auto &d : m.scsi.dev) d.reset();
                 std::string d = scsi_dir_of(cfg);
                 if (!d.empty()) m.scsi.attach_dir(d);
+                apply_saved_mounts();
                 scsi_note = "SCSI: " + (d.empty() ? std::string("no folder") : d) + "  (restart the ASR-10 to scan the new drives)";
             }
             if (boot_changed) {           // restart the ASR-10 the new way: no floppy (SCSI boot) or the OS disk in the drive
@@ -1069,6 +1335,11 @@ int main(int argc, char **argv) {
                                        : "Restarted without the DI-10 Digital I/O board";
             }
         }
+        if (fpage.folder() != cfg.floppy_dir && !cfg.floppy_dir.empty()) fpage.set_folder(cfg.floppy_dir);
+        if (!cfg.scsi_library.empty()) { if (spage.folder() != cfg.scsi_library) spage.set_folder(cfg.scsi_library); }
+        else if (spage.folder() != scsi_dir_of(cfg)) spage.set_folder(scsi_dir_of(cfg));
+        fpage.set_labels_folder(cfg.labels_dir);
+        spage.set_labels_folder(cfg.labels_dir);
         midi.apply(cfg.midi_in, cfg.midi_out);
         opt_msg = midi.error.empty() ? "" : midi.error;
         fast_disk = cfg.fast_disk;
@@ -1078,18 +1349,31 @@ int main(int argc, char **argv) {
     const int OX = 110, OY = 52, OW = 1180, OH = 548;
     const int ROW_H = 26, Y0 = OY + 70, LABEL_W = 214, FIELD_W = 330, COL_X[2] = { OX + 36, OX + 616 };
     const SDL_Rect btn_apply{OX + OW - 214, OY + OH - 46, 70, 26}, btn_close{OX + OW - 112, OY + OH - 46, 70, 26};
-    struct Sect { const char *title; int col, y, first, last; };
-    // sections: title, column, top, first and last row
+    struct Sect { const char *title; int col, y; std::vector<int> rows; };
+    // sections: title, column, top, rows. (The AUX outputs, the SCSI drives and the screen type
+    // are not here: they have their own menus, OEX, SCSI and View > Screen)
     const Sect sects[5] = {
-        { "Audio outputs", 0, Y0, O_API, O_DOUT },
-        { "Input (sampler and Audio Tracks)", 1, Y0, O_IN, O_DIN },
-        { "MIDI", 1, Y0 + ROW_H * 5 + 6, O_MIDIIN, O_MIDIOUT },
-        { "SCSI drives (ZuluSCSI-style: HD0.img, CD5.iso ...)", 1, Y0 + ROW_H * 8 + 12, O_SCSI, O_BOOT },
-        { "Display, sound and disks", 0, Y0 + ROW_H * 10 + 6, O_DISPLAY, O_FAST } };
+        { "Audio outputs", 0, Y0, { O_API, O_OUT, O_RATE, O_BUF, O_MAIN, O_DOUT } },
+        { "Input (sampler and Audio Tracks)", 1, Y0, { O_IN, O_INL, O_INR, O_DIN } },
+        { "MIDI", 1, Y0 + ROW_H * 5 + 6, { O_MIDIIN, O_MIDIOUT } },
+        { "Sound and disks", 0, Y0 + ROW_H * 7 + 6, { O_FAST, O_BOOT } },
+        { "Folders", 1, Y0 + ROW_H * 8 + 12, { O_FLOPDIR, O_LIBDIR, O_LABDIR } } };
+    // OEX-6sr page (menu OEX): a copy of the Output Expander's top, with the AUX 1-3 outputs
+    // chosen under their legends. Positions in "photo units" (a 1450 x 645 picture of the box).
+    const int XX = 150, XY = 40, XW = 1100, XH = 489;
+    const float XS = XW / 1450.0f;
+    auto oxp = [&](float u) { return XX + u * XS; };
+    auto oyp = [&](float v) { return XY + v * XS; };
+    const float OEX_CX[3] = { 462, 846, 1216 };            // centres of the AUX groups
     auto field_rect = [&](int row) -> SDL_Rect {
+        if (oex_mode) {
+            if (row < O_AUX1 || row > O_AUX3) return SDL_Rect{ 0, 0, 0, 0 };
+            const float cx = OEX_CX[row - O_AUX1];
+            return SDL_Rect{ (int)oxp(cx - 109) + 2, (int)oyp(186), (int)(233 * XS) - 4, 26 };   // (its frame lines up with the rule)
+        }
         for (const Sect &sc : sects)
-            if (row >= sc.first && row <= sc.last)
-                return SDL_Rect{ COL_X[sc.col] + LABEL_W, sc.y + ROW_H * (1 + row - sc.first) + 3, FIELD_W, ROW_H - 6 };
+            for (size_t i = 0; i < sc.rows.size(); i++)
+                if (sc.rows[i] == row) return SDL_Rect{ COL_X[sc.col] + LABEL_W, sc.y + ROW_H * (1 + (int)i) + 3, FIELD_W, ROW_H - 6 };
         return SDL_Rect{ 0, 0, 0, 0 };
     };
     // drop-down list of the open field
@@ -1102,7 +1386,7 @@ int main(int argc, char **argv) {
         return r;
     };
     auto open_drop = [&](int row) {
-        if (row == O_NEWMAKE) { create_drive(); build_rows(); return; }   // an action, not a list
+        if (row == O_NEWMAKE && !oex_mode) { create_drive((unsigned)new_mb); build_rows(); return; }   // an action, not a list
         if (row < 0 || rows[row].items.empty()) return;
         drop_row = row; drop_hover = rows[row].sel;
         int n = (int)rows[row].items.size();
@@ -1115,13 +1399,14 @@ int main(int argc, char **argv) {
         drop_top = std::clamp(drop_top, 0, std::max(0, n - DROP_MAX));
     };
     // keyboard order of the fields
-    const int ORDER[O_N] = { O_API, O_OUT, O_RATE, O_BUF, O_MAIN, O_AUX1, O_AUX2, O_AUX3, O_DOUT, O_IN, O_INL, O_INR, O_DIN, O_MIDIIN, O_MIDIOUT, O_SCSI, O_NEWSIZE, O_NEWMAKE, O_BOOT, O_DISPLAY, O_DAC, O_FAST };
-    auto order_pos = [&](int row) { for (int i = 0; i < O_N; i++) if (ORDER[i] == row) return i; return 0; };
+    const int ORDER[] = { O_API, O_OUT, O_RATE, O_BUF, O_MAIN, O_DOUT, O_FAST, O_BOOT, O_IN, O_INL, O_INR, O_DIN, O_MIDIIN, O_MIDIOUT };
+    const int N_ORDER = (int)(sizeof ORDER / sizeof ORDER[0]);
+    auto order_pos = [&](int row) { for (int i = 0; i < N_ORDER; i++) if (ORDER[i] == row) return i; return 0; };
     bool show_kb = cfg.show_keyboard;
     // window layout: keyboard strip shown or hidden (it is always there while the options are
     // open, they need the room)
     auto apply_layout = [&]() {
-        bool full = show_kb || opts_open;
+        bool full = show_kb || opts_open || phys.open || floppy_open || scsi_open;
         int nh = full ? H : STRIP_Y + STATUS_H;
         if (nh == H_cur) return;
         int ww, wh; SDL_GetWindowSize(win, &ww, &wh);
@@ -1133,6 +1418,7 @@ int main(int argc, char **argv) {
         if (resizable) SDL_SetWindowSize(win, ww, (int)(H_cur * sc + 0.5f));
     };
     nmenu.init(win, show_kb);
+    nmenu.set_display(vfd.lcd(), cfg.colour);
     nmenu.set_aspect(W, H_cur);           // resizing keeps the panel's proportions
     auto toggle_keyboard = [&]() {
         show_kb = !show_kb; cfg.show_keyboard = show_kb; cfg.save();
@@ -1152,7 +1438,8 @@ int main(int argc, char **argv) {
     uint32_t power_down_t = 0; bool power_held = false;
     bool rec_latched = false;       // RECORD works as a toggle in the window
     // Patch Select buttons (on the keyboard model they sit left of the wheels; panel indices 0/1)
-    const SDL_Rect patch_btn[2] = { { 22, KB_Y + KB_H - 30, 60, 26 }, { 92, KB_Y + KB_H - 30, 60, 26 } };
+    // side by side, close together, over the wheels
+    const SDL_Rect patch_btn[2] = { { 88 - 3 - 26, 424, 26, 17 }, { 88 + 3, 424, 26, 17 } };
     int held_ctl = -1;
     // Patch Select (68302 PB10/PB11): click = hold, right click = latch on/off (so that both can be on), [ and ] keys
     int held_patch = -1; bool patch_latched[2] = { false, false };
@@ -1163,11 +1450,13 @@ int main(int argc, char **argv) {
     int held_button = -1, held_key = -1;
     bool arrows_both = false;                       // right click on Up/Down: both arrows held
     bool kb_down[KEYS] = {};
+    bool wheel_midi[2] = { false, false };          // the wheel in the window shows the MIDI value
     int velocity = 100;
     std::string status = disk.empty() ? (boot_scsi ? "Booting from SCSI: no floppy in the drive (drop a disk image on the window to insert one)"
                                                    : "No OS disk found in the roms folder: drop a disk image (.img, .ede, .eda, .hfe) or an instrument (.efa/.efe) on the window")
                                       : "Disk: " + disk;
     uint32_t status_t = SDL_GetTicks();
+    if (!safe_note.empty()) status = safe_note;
     auto set_in_level = [&](float v, bool save) {
         in_level = std::clamp(v, 0.0f, 1.0f);
         m.input_gain.store(RackUI::input_gain(in_level));
@@ -1186,20 +1475,39 @@ int main(int argc, char **argv) {
     // a disk image: SCSI if it is named/sized like one (HD0.img, CD5.iso, > 2 MB), else the floppy drive
     // Ensoniq single files (.efe/.efa, Giebler format) dropped together go on one temporary
     // floppy (high density if they need it), which is then put in the drive
+    // Files too big for a floppy (over 1.6 MB together) go on a temporary SCSI hard disk instead,
+    // on a free SCSI ID (the one used last time for this, when it is still ours)
     std::vector<std::string> drop_files;
+    int efe_scsi_id = -1; std::string efe_scsi_path;
     auto insert_files = [&](const std::vector<std::string> &files) {
-        std::string path, label, err = efe::make_disk_file(files, true, "asr10-", path, label);
+        std::string path, label, err;
+        if (efe::too_big_for_floppy(files, true)) {
+            if (!m.scsi_fitted) { status = "Too big for a floppy disk: turn SCSI on (Options) to load it from a hard disk"; status_t = SDL_GetTicks(); return; }
+            err = efe::make_scsi_disk_file(files, true, "asr10-scsi-", path, label);
+            if (!err.empty()) { status = err; status_t = SDL_GetTicks(); return; }
+            int id = -1;
+            if (efe_scsi_id >= 0 && m.scsi.dev[efe_scsi_id] && m.scsi.dev[efe_scsi_id]->path == efe_scsi_path) id = efe_scsi_id;
+            for (int c : { 5, 6, 4, 2, 1, 0, 7 }) if (id < 0 && !m.scsi.dev[c]) id = c;
+            if (id < 0) { status = "Too big for a floppy disk, and every SCSI ID is in use: unmount a drive (SCSI > Drive Library)"; status_t = SDL_GetTicks(); return; }
+            if (!m.scsi.attach(id, path, ScsiDevice::HD)) { status = "Cannot mount " + path; status_t = SDL_GetTicks(); return; }
+            efe_scsi_id = id; efe_scsi_path = path;
+            status = (files.size() == 1 ? "\"" + label + "\"" : std::to_string(files.size()) + " files") + " went on a SCSI hard disk (ID " +
+                     std::to_string(id) + "): CMD > System/MIDI > CHANGE STORAGE DEVICE = SCSI " + std::to_string(id) + ", then LOAD";
+            status_t = SDL_GetTicks();
+            return;
+        }
+        err = efe::make_disk_file(files, true, "asr10-", path, label);
         if (!err.empty()) { status = err; status_t = SDL_GetTicks(); return; }
         if (m.fdc.dirty && !readonly) m.fdc.save();
         if (m.insert_disk(path))
-            status = files.size() == 1 ? "\"" + label + "\" is on the disk in the drive: press LOAD to load it"
-                                       : std::to_string(files.size()) + " files are on the disk in the drive: press LOAD to load them";
+            status = (files.size() == 1 ? "\"" + label + "\" was mounted as a floppy disk" : std::to_string(files.size()) + " files were mounted as a floppy disk") +
+                     std::string(": press LOAD to load ") + (files.size() == 1 ? "it" : "them");
         else status = "Cannot open " + path;
         status_t = SDL_GetTicks();
     };
     auto open_image = [&](const std::string &p) {
         if (efe::is_single_file(p)) { insert_files({ p }); return; }
-        std::string r = m.scsi.attach_file(p);
+        std::string r = m.scsi.attach_file(p, 3, 4);        // (an .iso goes on SCSI ID 4)
         if (!r.empty()) { status = r; status_t = SDL_GetTicks(); return; }
         if (m.fdc.dirty && !readonly) m.fdc.save();
         if (m.insert_disk(p)) status = "Disk inserted: " + p; else status = "Cannot open " + p;
@@ -1209,6 +1517,32 @@ int main(int argc, char **argv) {
         if (readonly || !m.fdc.dirty) return;
         if (m.fdc.save()) { status = "Disk saved: " + m.fdc.path; status_t = SDL_GetTicks(); }
     };
+    // ---- save states (States menu, Ctrl+Shift+1..8 = save, Ctrl+1..8 = load); the machine lock is held
+    auto refresh_state_slots = [&]() {
+        if (pref_dir.empty()) return;
+        std::string l[8]; bool u[8];
+        for (int i = 0; i < 8; i++) l[i] = state_slots::label(pref_dir, i, &u[i]);
+        nmenu.set_state_slots(l, u);
+    };
+    auto state_slot = [&](int slot, bool save) {
+        status_t = SDL_GetTicks();
+        if (pref_dir.empty()) { status = "No settings folder: save states are not available"; return; }
+        const std::string f = state_slots::path(pref_dir, slot), n = std::to_string(slot + 1);
+        if (save) {
+            save_disk();                                // (the state takes the floppy back from its file)
+            status = state_slots::write(f, m.save_state()) ? "State saved in slot " + n : "Cannot write " + f;
+            refresh_state_slots();
+            return;
+        }
+        std::vector<uint8_t> d;
+        if (!state_slots::read(f, d)) { status = "Slot " + n + " is empty"; return; }
+        save_disk();
+        std::string why;
+        if (!m.load_state(d, &why)) { status = "Cannot load slot " + n + ": " + why; return; }
+        held_button = -1; held_key = -1; held_ctl = -1;
+        status = "State " + n + " loaded" + (why.empty() ? std::string() : "  (" + why + ")");
+    };
+    refresh_state_slots();
 
     auto shortcut = [&](SDL_Keycode kc) -> int {
         switch (kc) {
@@ -1242,12 +1576,14 @@ int main(int argc, char **argv) {
     std::string shown_title;
 
     while (!quit) {
+        safe.tick(SDL_GetTicks());   // (the devices have run a while: the marker goes)
         Panel pv;                     // snapshot of the machine state for drawing
         bool fdc_dirty, has_disk, scsi_fitted, drive_busy, audio_leds[4];
         uint32_t scsi_act = 0, scsi_wr = 0;
         float in_lvl[2];
         std::string scsi_sum, disk_path;
-        bool want_options = false, want_apply = false, want_kb_toggle = false, want_open = false, want_record = false;
+        std::string bus_paths[8];
+        bool want_options = false, want_oex = false, want_scsi_folder = false, want_scsi_mount = false, want_apply = false, want_kb_toggle = false, want_open = false, want_record = false, want_export = false, want_floppy = false, want_floppy_folder = false, want_scsi_lib = false, want_scsi_lib_folder = false;
         {
             // collect the events first: on Windows SDL_PollEvent can block while the window is
             // dragged, and the machine must not stay locked meanwhile
@@ -1267,9 +1603,163 @@ int main(int argc, char **argv) {
                     case NativeMenu::RESET: save_disk(); m.reset(); status = "Reset"; status_t = SDL_GetTicks(); break;
                     case NativeMenu::EXIT: quit = true; break;
                     case NativeMenu::TOGGLE_KEYBOARD: want_kb_toggle = true; break;
-                    case NativeMenu::OPTIONS: if (opts_open) opts_open = false; else want_options = true; break;
+                    case NativeMenu::OPTIONS: if (opts_open && !oex_mode) opts_open = false; else want_options = true; break;
+                    case NativeMenu::OEX: if (opts_open && oex_mode) opts_open = false; else want_oex = true; break;
+                    case NativeMenu::SCSI_FOLDER: want_scsi_folder = true; break;
+                    case NativeMenu::SCSI_MOUNT: want_scsi_mount = true; break;
+                    case NativeMenu::SCSI_PHYSICAL:          // (one page at a time: the Drive Library / Floppy page close)
+                        if (scsi_open || floppy_open) { scsi_open = false; floppy_open = false; spage.close_chooser(); apply_layout(); }
+                        phys.open = true; phys.msg.clear(); phys_rescan(); break;
                     case NativeMenu::RECORD_WAV: want_record = true; break;
-                    default: break;
+                    case NativeMenu::EXPORT_WAVS: want_export = true; break;
+                    case NativeMenu::FLOPPY_PAGE: if (floppy_open) { floppy_open = false; apply_layout(); } else want_floppy = true; break;
+                    case NativeMenu::FLOPPY_FOLDER: want_floppy_folder = true; break;
+                    case NativeMenu::SCSI_LIBRARY: if (scsi_open) { scsi_open = false; apply_layout(); } else want_scsi_lib = true; break;
+                    case NativeMenu::SCSI_LIB_FOLDER: want_scsi_lib_folder = true; break;
+                    case NativeMenu::STATE_FOLDER: if (!pref_dir.empty()) state_slots::open_folder(pref_dir); break;
+                    case NativeMenu::SCREEN_VFD: case NativeMenu::SCREEN_LCD:       // View > Screen
+                        cfg.lcd = mc == NativeMenu::SCREEN_LCD; edit.lcd = cfg.lcd; cfg.save();
+                        vfd.set_lcd(cfg.lcd); nmenu.set_display(cfg.lcd, cfg.colour);
+                        if (opts_open) build_rows();
+                        break;
+                    default:
+                        if (mc >= NativeMenu::STATE_SAVE_0 && mc <= NativeMenu::STATE_SAVE_LAST) state_slot(mc - NativeMenu::STATE_SAVE_0, true);
+                        if (mc >= NativeMenu::STATE_LOAD_0 && mc <= NativeMenu::STATE_LOAD_LAST) state_slot(mc - NativeMenu::STATE_LOAD_0, false);
+                        if (mc >= NativeMenu::SCSI_CREATE_0 && mc < NativeMenu::SCSI_CREATE_0 + N_NEW_DRIVE_MB)
+                            create_drive((unsigned)NEW_DRIVE_MB[mc - NativeMenu::SCSI_CREATE_0]);
+                        if (mc >= NativeMenu::COLOUR_0 && mc < NativeMenu::COLOUR_0 + N_DISPLAY_COLOURS) {   // View > Colour
+                            cfg.colour = mc - NativeMenu::COLOUR_0; edit.colour = cfg.colour; cfg.save();
+                            apply_colour(); nmenu.set_display(vfd.lcd(), cfg.colour);
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                // ---- Floppy page: it takes the input
+                if (e.type == SDL_MOUSEMOTION) { mouse_x = e.motion.x; mouse_y = e.motion.y; }
+                // ---- SCSI page (Drive Library): it takes the input
+                if (scsi_open && !job.open && !phys.open) {
+                    if (e.type == SDL_KEYDOWN) {
+                        SDL_Keycode kc = e.key.keysym.sym;
+                        const bool ctrl = (e.key.keysym.mod & KMOD_CTRL) != 0;
+                        if (kc == SDLK_ESCAPE && spage.chooser_open()) spage.close_chooser();
+                        else if (kc == SDLK_ESCAPE || (kc == SDLK_d && ctrl)) { scsi_open = false; apply_layout(); if (kc == SDLK_d && !(e.key.keysym.mod & KMOD_SHIFT)) want_floppy = true; }
+                        else spage.key(kc);
+                    } else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT) {
+                        std::string pth; int sid = -1;
+                        switch (spage.click(e.button.x, e.button.y, pth, sid)) {
+                        case ScsiPage::MOUNT: {
+                            if (!lk.owns_lock()) lk.lock();
+                            ScsiDrive d;
+                            if (!scsi_drive_read(pth, d)) { status = "Cannot read " + pth; status_t = SDL_GetTicks(); break; }
+                            {   // the kind chosen in "Mount as" (kept for this image)
+                                const int mt = spage.mount_type();
+                                if (mt < 0) cfg.scsi_type.erase(pth); else cfg.scsi_type[pth] = mt;
+                                spage.set_types(cfg.scsi_type);
+                                scsi_set_type(d, mt);
+                            }
+                            for (int j = 0; j < 8; j++)
+                                if (j != sid && m.scsi.dev[j] && m.scsi.dev[j]->path == pth) { m.scsi.dev[j].reset(); cfg.scsi_mount[j] = "-"; }
+                            const std::string before = m.scsi.dev[sid] ? m.scsi.dev[sid]->path : std::string();
+                            if (m.scsi.attach(sid, pth, d.type, d.block_size)) {
+                                cfg.scsi_mount[sid] = pth; cfg.save();
+                                status = d.kind_name + " " + (d.id.empty() ? d.file : "\"" + d.id + "\"") + " on SCSI ID " + std::to_string(sid) +
+                                         (before.empty() ? "" : " (in place of " + std::filesystem::u8path(before).filename().u8string() + ")") +
+                                         ": reset the ASR-10 (File > Reset) for it to find the drive";
+                            } else status = "Cannot mount " + d.file + (m.scsi.attach_error.empty() ? "" : ": " + m.scsi.attach_error);
+                            status_t = SDL_GetTicks();
+                            break;
+                        }
+                        case ScsiPage::UNMOUNT:
+                            if (!lk.owns_lock()) lk.lock();
+                            if (sid >= 0 && sid < 8 && m.scsi.dev[sid]) {
+                                status = "SCSI ID " + std::to_string(sid) + " unmounted: " + std::filesystem::u8path(m.scsi.dev[sid]->path).filename().u8string();
+                                status_t = SDL_GetTicks();
+                                m.scsi.dev[sid].reset();
+                                cfg.scsi_mount[sid] = "-"; cfg.save();
+                            }
+                            break;
+                        case ScsiPage::CHOOSE_FOLDER: want_scsi_lib_folder = true; break;
+                        case ScsiPage::CLOSE: scsi_open = false; apply_layout(); break;
+                        default: break;
+                        }
+                    } else if (e.type == SDL_MOUSEWHEEL) spage.wheel(e.wheel.y);
+                    if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP || e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP ||
+                        e.type == SDL_MOUSEWHEEL || e.type == SDL_MOUSEMOTION || e.type == SDL_TEXTINPUT) continue;
+                }
+                if (floppy_open && !job.open && !phys.open) {
+                    if (e.type == SDL_KEYDOWN) {
+                        SDL_Keycode kc = e.key.keysym.sym;
+                        if (kc == SDLK_ESCAPE || (kc == SDLK_d && (e.key.keysym.mod & KMOD_CTRL))) { floppy_open = false; apply_layout(); if (kc == SDLK_d && (e.key.keysym.mod & KMOD_SHIFT)) want_scsi_lib = true; }
+                        else fpage.key(kc);
+                    } else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT) {
+                        std::string pth;
+                        switch (fpage.click(e.button.x, e.button.y, pth)) {
+                        case FloppyPage::INSERT: {
+                            if (!lk.owns_lock()) lk.lock();
+                            FloppyDisk fd;
+                            open_image(pth);
+                            if (floppy_read(pth, fd) && m.fdc.has_disk()) {
+                                status = "Disk " + (fd.id.empty() ? std::string() : "\"" + fd.id + "\" ") + "in the drive (" + fd.file + "): press LOAD to load from it";
+                                status_t = SDL_GetTicks();
+                            }
+                            floppy_open = false; apply_layout();
+                            break;
+                        }
+                        case FloppyPage::CHOOSE_FOLDER: want_floppy_folder = true; break;
+                        case FloppyPage::EJECT:
+                            if (!lk.owns_lock()) lk.lock();
+                            save_disk(); m.eject_disk(); status = "Disk ejected"; status_t = SDL_GetTicks();
+                            break;
+                        case FloppyPage::CLOSE: floppy_open = false; apply_layout(); break;
+                        default: break;
+                        }
+                    } else if (e.type == SDL_MOUSEWHEEL) fpage.wheel(e.wheel.y);
+                    if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP || e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP ||
+                        e.type == SDL_MOUSEWHEEL || e.type == SDL_MOUSEMOTION || e.type == SDL_TEXTINPUT) continue;
+                }
+                // ---- SCSI windows (progress of a new drive, drives list): they take the input
+                if (job.open || phys.open) {
+                    if (e.type == SDL_KEYDOWN) {
+                        SDL_Keycode kc = e.key.keysym.sym;
+                        if (job.open) {
+                            if (job.state == 1) { if (kc == SDLK_ESCAPE) job.cancel = true; }
+                            else if (job.finished && (kc == SDLK_ESCAPE || kc == SDLK_RETURN || kc == SDLK_KP_ENTER || kc == SDLK_SPACE)) job.open = false;
+                        } else if (kc == SDLK_ESCAPE) phys.open = false;
+                        else if (kc == SDLK_F5) phys_rescan();
+                    } else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT) {
+                        const int x = e.button.x, y = e.button.y;
+                        if (job.open) {
+                            if (inside(btn_job, x, y)) { if (job.state == 1) job.cancel = true; else if (job.finished) job.open = false; }
+                        } else if (inside(btn_pclose, x, y)) phys.open = false;
+                        else if (inside(btn_rescan, x, y)) phys_rescan();
+                        else {
+                            if (!lk.owns_lock()) lk.lock();
+                            for (int i = 0; i < 8; i++)
+                                if (i != 3 && m.scsi.dev[i] && inside(bus_btn(i), x, y)) {
+                                    phys.msg = "ID " + std::to_string(i) + " unmounted: " + m.scsi.dev[i]->path; phys.msg_err = false;
+                                    m.scsi.dev[i].reset();
+                                }
+                            std::vector<RawDisk::Info> l;
+                            { std::lock_guard<std::mutex> g(phys.mx); l = phys.list; }
+                            for (int j = 0; !phys.busy && j < PROWS && phys_top + j < (int)l.size(); j++) {
+                                const RawDisk::Info &in = l[phys_top + j];
+                                if (!in.ensoniq || !inside(phys_btn(j), x, y)) continue;
+                                bool there = false;
+                                for (auto &d : m.scsi.dev) if (d && d->path == in.path) there = true;
+                                if (there) break;
+                                const int id = 4;            // (a physical drive always goes on SCSI ID 4, as dropped .iso images)
+                                const std::string before = m.scsi.dev[id] ? m.scsi.dev[id]->path : std::string();
+                                if (m.scsi.attach(id, in.path, in.cd ? ScsiDevice::CD : ScsiDevice::HD)) {
+                                    phys.msg = in.name + " mounted on SCSI ID " + std::to_string(id) + (before.empty() ? "" : " (in place of " + before + ")") + " (read-only). Reset the ASR-10 (File > Reset) to see it";
+                                    phys.msg_err = false;
+                                } else { phys.msg = "Cannot mount " + in.name + ": " + m.scsi.attach_error; phys.msg_err = true; }
+                                break;
+                            }
+                        }
+                    } else if (e.type == SDL_MOUSEWHEEL && phys.open && !job.open) {
+                        int n; { std::lock_guard<std::mutex> g(phys.mx); n = (int)phys.list.size(); }
+                        phys_top = std::clamp(phys_top - e.wheel.y, 0, std::max(0, n - PROWS));
                     }
                     continue;
                 }
@@ -1291,8 +1781,10 @@ int main(int argc, char **argv) {
                             }
                         } else {
                             if (kc == SDLK_ESCAPE || kc == SDLK_F10) opts_open = false;
-                            else if (kc == SDLK_UP) opt_cur = ORDER[(order_pos(opt_cur) + O_N - 1) % O_N];
-                            else if (kc == SDLK_DOWN || kc == SDLK_TAB) opt_cur = ORDER[(order_pos(opt_cur) + 1) % O_N];
+                            else if (oex_mode && kc == SDLK_UP) opt_cur = O_AUX1 + (opt_cur - O_AUX1 + 2) % 3;
+                            else if (oex_mode && (kc == SDLK_DOWN || kc == SDLK_TAB)) opt_cur = O_AUX1 + (opt_cur - O_AUX1 + 1) % 3;
+                            else if (kc == SDLK_UP) opt_cur = ORDER[(order_pos(opt_cur) + N_ORDER - 1) % N_ORDER];
+                            else if (kc == SDLK_DOWN || kc == SDLK_TAB) opt_cur = ORDER[(order_pos(opt_cur) + 1) % N_ORDER];
                             else if (kc == SDLK_LEFT) change(opt_cur, -1);
                             else if (kc == SDLK_RIGHT) change(opt_cur, +1);
                             else if (kc == SDLK_RETURN || kc == SDLK_KP_ENTER || kc == SDLK_SPACE) open_drop(opt_cur);
@@ -1315,10 +1807,18 @@ int main(int argc, char **argv) {
                             int was = drop_row; drop_row = -1;
                             if (inside(field_rect(was), x, y)) continue;       // a second click closes it
                         }
+                        if (oex_mode) {           // OEX page: a field, or outside the box = close
+                            SDL_Rect box{ XX, XY, XW, XH };
+                            if (!inside(box, x, y)) { opts_open = false; continue; }
+                            for (int row = O_AUX1; row <= O_AUX3; row++)
+                                if (inside(field_rect(row), x, y)) { opt_cur = row; open_drop(row); break; }
+                            continue;
+                        }
                         if (inside(btn_apply, x, y)) do_apply();
                         else if (inside(btn_close, x, y)) opts_open = false;
                         else for (int row = 0; row < O_N; row++) {
                             SDL_Rect f = field_rect(row);
+                            if (f.w == 0) continue;           // (a row of another menu)
                             SDL_Rect hit{ f.x - LABEL_W, f.y - 3, f.w + LABEL_W, f.h + 6 };
                             if (inside(hit, x, y)) { opt_cur = row; if (inside(f, x, y)) open_drop(row); break; }
                         }
@@ -1390,7 +1890,7 @@ int main(int argc, char **argv) {
                         Ctl &c = controls[ci];
                         if (!c.on_rack && H_cur != H) continue;          // keyboard strip hidden
                         if (ctl_hit(c, x, y)) {
-                            held_ctl = (int)ci; ctl_from_mouse(c, x, y); m.analog[c.ch] = ctl_raw(c);
+                            held_ctl = (int)ci; ctl_from_mouse(c, x, y); m.analog[c.ch] = ctl_raw(c); ctl_in_hand = true; ctl_touch_t = SDL_GetTicks();
                         }
                     }
                     if (held_button < 0 && held_ctl < 0 && H_cur == H) {
@@ -1414,7 +1914,7 @@ int main(int argc, char **argv) {
                     if (held_ctl >= 0) {
                         Ctl &c = controls[held_ctl];
                         if (c.spring) { c.val = 0.5; m.analog[c.ch] = ctl_raw(c); }
-                        held_ctl = -1;
+                        held_ctl = -1; ctl_in_hand = false; ctl_touch_t = SDL_GetTicks();
                     }
                     if (held_patch >= 0) { m.set_patch_select(held_patch, patch_latched[held_patch]); held_patch = -1; }
                     if (held_button == RackUI::AUDIO_A || held_button == RackUI::AUDIO_B) { m.audio_button[held_button - RackUI::AUDIO_A] = false; held_button = -1; }
@@ -1424,7 +1924,7 @@ int main(int argc, char **argv) {
                     break;
                 case SDL_MOUSEMOTION:
                     if (knob_drag) set_in_level(knob_v0 + (knob_y0 - e.motion.y) / 200.0f, false);
-                    if (held_ctl >= 0) { Ctl &c = controls[held_ctl]; ctl_from_mouse(c, e.motion.x, e.motion.y); m.analog[c.ch] = ctl_raw(c); }
+                    if (held_ctl >= 0) { Ctl &c = controls[held_ctl]; ctl_from_mouse(c, e.motion.x, e.motion.y); m.analog[c.ch] = ctl_raw(c); ctl_touch_t = SDL_GetTicks(); }
                     if (held_key >= 0 && (e.motion.state & SDL_BUTTON_LMASK)) {
                         int k = key_at(e.motion.x, e.motion.y);
                         if (k >= 0 && k != held_key) { press_key(held_key, false, 64); held_key = k; press_key(k, true, velocity); }
@@ -1437,6 +1937,7 @@ int main(int argc, char **argv) {
                     }
                     int idx = e.wheel.y > 0 ? 10 : 11;
                     m.panel.button(idx, true); m.panel.button(idx, false);
+                    ctl_touch_t = SDL_GetTicks();
                     break;
                 }
                 case SDL_KEYDOWN: case SDL_KEYUP: {
@@ -1462,7 +1963,10 @@ int main(int argc, char **argv) {
                         if (cb >= 0) { held_kbd_button[sc] = cb; m.panel.button(cb, true); break; }
                     }
                     if (down && (e.key.keysym.mod & KMOD_CTRL)) {
+                        if (kc >= SDLK_1 && kc <= SDLK_8) { state_slot((int)(kc - SDLK_1), (e.key.keysym.mod & KMOD_SHIFT) != 0); break; }
                         if (kc == SDLK_o) want_options = true;
+                        if (kc == SDLK_d) { if (e.key.keysym.mod & KMOD_SHIFT) want_scsi_lib = true; else want_floppy = true; }   // the Floppy page / SCSI > Drive Library
+                        if (kc == SDLK_x && (e.key.keysym.mod & KMOD_SHIFT)) want_oex = true;   // the OEX page
                         if (kc == SDLK_w) want_record = true;
                         if (kc == SDLK_e) { save_disk(); m.eject_disk(); status = "Disk ejected"; status_t = SDL_GetTicks(); }   // (Ctrl+Shift+E)
                         if (kc == SDLK_s) save_disk();
@@ -1501,6 +2005,40 @@ int main(int argc, char **argv) {
             if (!lk.owns_lock()) lk.lock();
             // test hooks (emulated time)
             double emu_t = m.cycles() / m.cpu_clock;
+            if (export_at >= 0 && emu_t >= export_at) { export_at = -1; want_export_t = true; }
+            if (mslide_t0 >= 0) {                      // (testing: real mouse events, bottom to top)
+                static const uint32_t t_start = SDL_GetTicks();
+                static int phase = 0;
+                const double wt = (SDL_GetTicks() - t_start) / 1000.0;
+                for (auto &c : controls) if (c.ch == Asr10::AN_DATA && wt >= mslide_t0 && phase < 3) {
+                    double k = std::min(1.0, (wt - mslide_t0) / std::max(1e-3, mslide_t1 - mslide_t0));
+                    SDL_Event ev{}; const int mx = (int)(c.x + c.w / 2), my = (int)(c.y + c.h - 2 - k * (c.h - 4));
+                    if (phase == 0) { ev.type = SDL_MOUSEBUTTONDOWN; ev.button.button = SDL_BUTTON_LEFT; ev.button.x = mx; ev.button.y = my; phase = 1; }
+                    else if (k < 1) { ev.type = SDL_MOUSEMOTION; ev.motion.x = mx; ev.motion.y = my; ev.motion.state = SDL_BUTTON_LMASK; }
+                    else { ev.type = SDL_MOUSEBUTTONUP; ev.button.button = SDL_BUTTON_LEFT; ev.button.x = mx; ev.button.y = my; phase = 3; }
+                    ev.button.windowID = SDL_GetWindowID(win); SDL_PushEvent(&ev);
+                }
+                static std::string last;
+                std::string tx = m.panel.text();
+                if (tx != last) { last = tx; printf("[wall %6.2f emu %7.2f%s] |%s| adc=%d\n", wt, emu_t, turbo ? " T" : "", tx.c_str(), m.analog[Asr10::AN_DATA]); fflush(stdout); }
+            }
+            if (slide_t0 >= 0) {                       // (wall time: like a hand on the slider)
+                static const uint32_t t_start = SDL_GetTicks();
+                const double wt = (SDL_GetTicks() - t_start) / 1000.0;
+                for (auto &c : controls) if (c.ch == Asr10::AN_DATA && wt >= slide_t0) {
+                    double k = std::min(1.0, (wt - slide_t0) / std::max(1e-3, slide_t1 - slide_t0));
+                    c.val = slide_v0 + (slide_v1 - slide_v0) * k; m.analog[c.ch] = ctl_raw(c); if (k < 1) ctl_touch_t = SDL_GetTicks();
+                }
+                static std::string last;
+                std::string tx = m.panel.text();
+                if (tx != last) { last = tx; printf("[wall %6.2f emu %7.2f%s] |%s| adc=%d\n", wt, emu_t, turbo ? " T" : "", tx.c_str(), m.analog[Asr10::AN_DATA]); fflush(stdout); }
+            }
+            for (auto &tc : test_clicks) if (tc[0] >= 0 && emu_t >= tc[0]) {
+                tc[0] = -1;
+                SDL_Event ev{}; ev.type = SDL_MOUSEMOTION; ev.motion.x = (int)tc[1]; ev.motion.y = (int)tc[2]; ev.motion.windowID = SDL_GetWindowID(win); SDL_PushEvent(&ev);
+                SDL_Event d{}; d.type = SDL_MOUSEBUTTONDOWN; d.button.button = SDL_BUTTON_LEFT; d.button.x = (int)tc[1]; d.button.y = (int)tc[2]; d.button.clicks = 1; d.button.windowID = ev.motion.windowID; SDL_PushEvent(&d);
+                d.type = SDL_MOUSEBUTTONUP; SDL_PushEvent(&d);
+            }
             if (input_wav_at >= 0 && emu_t >= input_wav_at && !wav_in.empty()) { wav_pos = 0; wav_playing = true; input_wav_at = -1; }
             for (auto &ti : timed_inserts) if (ti.first >= 0 && emu_t >= ti.first) { ti.first = -1; open_image(ti.second); }
             for (auto &ab : auto_buttons) {
@@ -1511,6 +2049,9 @@ int main(int argc, char **argv) {
                     else if (ab.second == 1002) want_kb_toggle = true;                       // test: keyboard strip
                     else if (ab.second == 1001) want_apply = true;                          // test: apply options
                     else if (ab.second == 3000 || ab.second == 3001) m.set_patch_select(ab.second - 3000, true);   // test: Patch Select
+                    else if (ab.second >= 4000 && ab.second < 4208) {                       // test: save (40xx) / load (41xx) state slot xx
+                        state_slot(ab.second % 100, ab.second < 4100); ab.first = -1e30; continue;
+                    }
                     else if (ab.second >= 2000) m.panel.key(ab.second - 2000, 100, true);   // test: key on
                     else if (ab.second == RackUI::AUDIO_A || ab.second == RackUI::AUDIO_B) m.audio_button[ab.second - RackUI::AUDIO_A] = true;
                     else m.panel.button(ab.second, true);
@@ -1533,13 +2074,82 @@ int main(int argc, char **argv) {
             for (int l = 0; l < 4; l++) audio_leds[l] = m.audio_led(l);
             for (int c2 = 0; c2 < 2; c2++) { in_lvl[c2] = m.in_peak_ch[c2]; m.in_peak_ch[c2] = 0; }
             scsi_sum = scsi_fitted ? m.scsi.summary() : std::string("off");
+            for (int i = 0; i < 8; i++) bus_paths[i] = m.scsi.dev[i] ? m.scsi.dev[i]->path : std::string();
             // WAV recording: what happened, or what it is doing, stays in the status line
             if (!rec.event.empty()) { status = rec.event; rec.event.clear(); status_t = SDL_GetTicks(); }
             else if (rec.active()) { status = rec.status(); status_t = SDL_GetTicks(); }
             if (shot_at >= 0 && emu_t >= shot_at) shot_at = -2;      // take it after drawing
             if (open_opts_at_start) { open_opts_at_start = false; open_options(); apply_layout(); }
+            if (open_oex_at_start) { open_oex_at_start = false; open_oex(); apply_layout(); }
+            if (open_scsi_at_start) { open_scsi_at_start = false; phys.open = true; phys_rescan(); apply_layout(); }
+            if (!open_scsi_lib_at_start.empty()) { spage.set_folder(open_scsi_lib_at_start); open_scsi_lib_at_start.clear(); scsi_open = true; apply_layout(); }
+            if (!open_floppy_at_start.empty()) { fpage.set_folder(open_floppy_at_start); open_floppy_at_start.clear(); floppy_open = true; apply_layout(); }
+            if (create_at_start) { create_drive((unsigned)create_at_start); create_at_start = 0; }
         }
-        if (want_options) open_options();      // enumerates devices: done with the machine unlocked
+        if (want_options) { open_options(); oex_mode = false; apply_layout(); }   // enumerates devices: done with the machine unlocked
+        if (want_oex) { open_oex(); apply_layout(); }
+        if (want_scsi_folder) {                // SCSI > Choose Drives Folder (the dialog runs with the machine unlocked)
+            std::string d = nmenu.choose_folder_dialog("SCSI drive images folder (HD0.img, CD5.iso ...)");
+            if (!d.empty()) {
+                std::lock_guard<std::mutex> g(mmx);
+                cfg.scsi_dir = d; edit.scsi_dir = d; cfg.save();
+                for (auto &dv : m.scsi.dev) dv.reset();
+                m.scsi.attach_dir(d);
+                apply_saved_mounts();
+                status = "SCSI drives folder: " + d + "  (" + m.scsi.summary() + ")  -  reset the ASR-10 to scan the drives";
+                status_t = SDL_GetTicks();
+                if (opts_open) build_rows();
+            }
+        }
+        if (want_scsi_mount) {                 // SCSI > Mount Drive Image
+            std::string p = nmenu.open_disk_dialog();
+            if (!p.empty()) {
+                std::lock_guard<std::mutex> g(mmx);
+                std::string r = m.scsi.attach_file(p);
+                if (r.empty()) {               // a small image with no ZuluSCSI name: on the first free ID anyway
+                    std::string ext = std::filesystem::u8path(p).extension().u8string();
+                    for (auto &c : ext) c = (char)tolower((unsigned char)c);
+                    int id = free_scsi_id();
+                    if (id < 0) r = "No free SCSI ID (0-6)";
+                    else if (m.scsi.attach(id, p, scsi_guess_type(p))) r = "SCSI ID " + std::to_string(id) + ": " + m.scsi.dev[id]->describe();
+                    else r = "Cannot open " + p;
+                }
+                if (r.rfind("SCSI ID", 0) == 0) r += "  -  reset the ASR-10 (File > Reset) to see it";
+                status = r; status_t = SDL_GetTicks();
+            }
+        }
+        if (job.open && !job.finished && job.state >= 2) {   // the new drive is written (or it failed)
+            if (job.th.joinable()) job.th.join();
+            job.finished = true;
+            if (job.state == 2) {
+                std::lock_guard<std::mutex> g(mmx);
+                if (!m.scsi.dev[job.id]) m.scsi.attach(job.id, job.path, ScsiDevice::HD);
+                job.result = "HD" + std::to_string(job.id) + ".img (" + job.name + ") is on SCSI ID " + std::to_string(job.id) +
+                             ". Reset the ASR-10 (File > Reset) to use it.";
+                if (opts_open) build_rows();
+            }
+        }
+        if (want_floppy_folder) {              // Floppy > Choose Disks Folder
+            std::string d = nmenu.choose_folder_dialog("Folder with your floppy disk images (.img, .ede, .eda, .hfe)");
+            if (!d.empty()) { cfg.floppy_dir = d; cfg.save(); fpage.set_folder(d); want_floppy = true; }
+        }
+        if (want_scsi_lib_folder) {            // SCSI > Choose Library Folder
+            std::string d = nmenu.choose_folder_dialog("Folder with your SCSI drive images (hard disks, CD-ROMs, Zip, Jaz, SyQuest, MO)");
+            if (!d.empty()) { cfg.scsi_library = d; cfg.save(); spage.set_folder(d); want_scsi_lib = true; }
+        }
+        if (want_scsi_lib) {                   // SCSI > Drive Library
+            const std::string d = cfg.scsi_library.empty() ? scsi_dir_of(cfg) : cfg.scsi_library;
+            if (spage.folder() != d) spage.set_folder(d);
+            if (opts_open) opts_open = false;
+            phys.open = false; floppy_open = false;
+            scsi_open = true; apply_layout();
+        }
+        if (want_floppy) {                     // Floppy > Disk Library
+            if (fpage.folder() != cfg.floppy_dir) fpage.set_folder(cfg.floppy_dir);
+            if (opts_open) opts_open = false;
+            phys.open = false; scsi_open = false;
+            floppy_open = true; apply_layout();
+        }
         if (want_open) {                       // the file dialog runs with the machine unlocked
             std::string p = nmenu.open_disk_dialog();
             if (!p.empty()) { std::lock_guard<std::mutex> g(mmx); open_image(p); }
@@ -1552,9 +2162,25 @@ int main(int argc, char **argv) {
                 if (!d.empty()) { std::lock_guard<std::mutex> g(mmx); rec.arm(d); }
             }
         }
+        if (want_export_t) { want_export = true; want_export_t = false; }
+        if (want_export) {                     // File > Export Samples to WAV
+            std::string d = export_dir.empty() ? nmenu.choose_folder_dialog("Folder for the WAV files (a folder is made for each instrument)") : export_dir;
+            export_dir.clear();
+            if (!d.empty()) {
+                std::vector<uint8_t> snap;
+                { std::lock_guard<std::mutex> g(mmx); snap = m.ram; }   // (written out with the machine running)
+                sample_export::Live live; live.os = &snap;   // (the OS's instrument table is in the same RAM)
+                auto res = sample_export::export_wavs(snap, d, live);
+                if (!res.error.empty() && !res.samples) status = res.error;
+                else status = "Exported " + std::to_string(res.samples) + " samples from " + std::to_string(res.instruments) +
+                              (res.instruments == 1 ? " instrument" : " instruments") + (res.error.empty() ? "" : " (" + res.error + ")");
+                status_t = SDL_GetTicks();
+            }
+        }
         if (want_kb_toggle) toggle_keyboard();
         apply_layout();                        // the keyboard strip comes back while the options are open
         if (want_apply && opts_open) apply_options();
+        if (oex_apply) { oex_apply = false; if (opts_open && oex_mode) apply_options(); }
 
         // ------------------------------------------------------------ draw
         uint32_t t = SDL_GetTicks();
@@ -1580,50 +2206,143 @@ int main(int argc, char **argv) {
             rs.in_left = in_lvl[0]; rs.in_right = in_lvl[1]; rs.input_level = in_level;
             rs.power_held = power_held;
             for (int l = 0; l < 4; l++) rs.audio_led[l] = audio_leds[l];
+            rack.set_pixel_scale(hq_pixel_scale(R));      // (copies of the legends at the window's pixel size)
             rack.draw(rs, vfd);
+            faceplate.draw(R, SDL_Rect{ 0, 0, W, STRIP_Y });
         }
         (void)blink_on;
 
         if (H_cur == H) {
-            // controller strip: wheels and keyboard
-            fill(0, STRIP_Y, W, STATUS_Y - STRIP_Y - 4, 0x161719);
-            fill(0, STRIP_Y, W, 1, 0x2a2b2e);
-            for (auto &c : controls) {
-                if (c.on_rack) continue;
-                int cx = (int)c.x, cy = (int)c.y, cw = (int)c.w, ch = (int)c.h;
-                fill(cx - 3, cy - 3, cw + 6, ch + 6, 0x050505);
-                fill(cx, cy, cw, ch, 0x1d1e21);
-                // wheel: ribs that move with the value
-                int off = (int)((1.0 - c.val) * 24);
-                for (int ry = cy + (off % 8); ry < cy + ch; ry += 8) fill(cx + 4, ry, cw - 8, 2, 0x2c2d31);
-                int py = cy + (int)((1.0 - c.val) * (ch - 14));
-                fill(cx + 2, py, cw - 4, 14, 0x55585e);
-                fill(cx + 2, py + 6, cw - 4, 2, 0xd0d0d0);
-                text_c(cx + cw / 2, cy + ch + 6, c.label, 1, 0x8a8f96);
+            // controller strip, drawn like the keyboard models (ASR-10, EPS-16 Plus): dark case,
+            // Patch Select buttons and wheels on the left, the keys under a rail
+            // what comes in by MIDI moves the keys, wheels and buttons too
+            uint16_t mnote[KEYS];
+            for (int k = 0; k < KEYS; k++) mnote[k] = midi_view.note[k].load();
+            {
+                static uint32_t seen_seq[2] = { 0, 0 };
+                const uint32_t sq[2] = { midi_view.bend_seq.load(), midi_view.mod_seq.load() };
+                for (int w = 0; w < 2; w++) if (sq[w] != seen_seq[w]) { seen_seq[w] = sq[w]; wheel_midi[w] = true; }
             }
+            fill(0, STRIP_Y, W, STATUS_Y - STRIP_Y, 0x141517);
+            grad(0, STRIP_Y, W, 10, 0x26272a, 0x141517);
+            fill(0, STRIP_Y, W, 1, 0x34353a);
 
+            // Patch Select: two light grey square buttons
+            ui.draw(UiText::SMALL, "Patch Select", 88.0f, 405, 0xd2d3d5, 0, 1);
+            const int mpatch = midi_view.patch.load();
             for (int ps = 0; ps < 2; ps++) {
                 const SDL_Rect &r = patch_btn[ps];
-                bool held = held_patch == ps || patch_latched[ps];
+                bool held = held_patch == ps || patch_latched[ps] || (mpatch & (ps == 0 ? 0x40 : 0x20));
                 for (int s2 = 0; s2 < 512; s2++) if (held_kbd_button[s2] == 100 + ps) held = true;
-                fill(r.x - 2, r.y - 2, r.w + 4, r.h + 5, 0x050505);
-                fill(r.x, r.y + (held ? 1 : 0), r.w, r.h, held ? 0x1c1d1f : 0x2c2d31);
-                fill(r.x, r.y + (held ? 1 : 0), r.w, 1, held ? 0x2a2b2e : 0x4a4c51);
+                fill(r.x - 3, r.y - 3, r.w + 6, r.h + 7, 0x050506);                 // hole in the case
+                const int dy = held ? 2 : 0;
+                fill(r.x, r.y + r.h + dy - 1, r.w, 3 - dy, 0x5b5c5a);                // its side
+                grad(r.x, r.y + dy, r.w, r.h - 1, held ? 0x8e8f8b : 0xc3c4bf, held ? 0x7c7d79 : 0xa6a7a2);
+                fill(r.x, r.y + dy, r.w, 1, held ? 0x9c9d99 : 0xdedfda);
+                fill(r.x, r.y + dy, 1, r.h - 1, held ? 0x969793 : 0xd2d3ce);
+                fill(r.x + r.w - 1, r.y + dy, 1, r.h - 1, 0x8a8b87);
             }
-            text_c(87, KB_Y + KB_H - 44, "PATCH SELECT", 1, 0x8a8f96);
 
-            // keyboard
-            for (int pass = 0; pass < 2; pass++)
-                for (int k = 0; k < KEYS; k++) {
-                    if (is_black(k) != (pass == 1)) continue;
-                    SDL_Rect r = key_rect(k);
-                    uint32_t c = is_black(k) ? (kb_down[k] ? 0x505a66 : 0x0d0d0e) : (kb_down[k] ? 0xb0c8e0 : 0xeeece6);
-                    fill(r.x, r.y, r.w, r.h, c);
-                    if (!is_black(k)) { frame(r.x, r.y, r.w, r.h, 0x3a3a3a); fill(r.x + 1, r.y + r.h - 5, r.w - 2, 4, kb_down[k] ? 0x98aec4 : 0xd4d2cc); }
-                    else fill(r.x + 2, r.y + r.h - 6, r.w - 4, 4, 0x2a2b2d);
-                    if (k % 12 == 0) { char n[8]; snprintf(n, sizeof n, "C%d", k / 12 + 2); text_c(r.x + r.w / 2, r.y + r.h - 16, n, 1, 0x707070); }
+            // wheels: a dark rubber cylinder in a slot, with grooves that roll with the value
+            for (size_t ci = 0; ci < controls.size(); ci++) {
+                Ctl &c = controls[ci];
+                if (c.on_rack) continue;
+                const int w = c.ch == Asr10::AN_PITCH ? 0 : 1;
+                if ((int)ci == held_ctl) wheel_midi[w] = false;
+                double val = c.val;
+                if (wheel_midi[w]) val = w == 0 ? midi_view.bend.load() / 16383.0 : midi_view.mod.load() / 127.0;
+                const float cx = c.x, cy = c.y, cw = c.w, ch = c.h;
+                fill((int)cx - 4, (int)cy - 7, (int)cw + 8, (int)ch + 14, 0x050506);   // the slot
+                grad(cx - 4, cy - 7, cw + 8, 4, 0xa0000000, 0x00000000);
+                fill((int)cx - 4, (int)(cy + ch + 6), (int)cw + 8, 1, 0x2c2d30);        // lit lower lip
+                // the cylinder: brightest where it faces up, darker towards both ends
+                const int N = 22;
+                for (int i = 0; i < N; i++) {
+                    double a0 = -M_PI / 2 + M_PI * i / N, a1 = -M_PI / 2 + M_PI * (i + 1) / N;
+                    float y0 = cy + ch / 2 + (float)(ch / 2 * sin(a0)), y1 = cy + ch / 2 + (float)(ch / 2 * sin(a1));
+                    auto shade = [](double a) {
+                        double l = 0.18 + 0.82 * cos(a - 0.25);
+                        if (l < 0.1) l = 0.1;
+                        int g = (int)(10 + 50 * l);
+                        return (uint32_t)((g << 16) | (g << 8) | (g + 2));
+                    };
+                    grad(cx, y0, cw, y1 - y0 + 0.5f, shade(a0), shade(a1));
                 }
-            fill(KB_X, KB_Y, KB_W, 3, 0x7a1c14);           // felt strip
+                // rounded edges of the wheel (it is narrower than its slot)
+                grad(cx, cy, 4, ch, 0x90000000, 0x00000000, true);
+                grad(cx + cw - 4, cy, 4, ch, 0x00000000, 0x90000000, true);
+                // the dent pressed into the rim: it marks where the wheel is (about 100 degrees of
+                // travel; centred at rest for the pitch wheel, low for the mod wheel at 0)
+                const double turn = (val - 0.5) * 1.75, da = 0.13;
+                const double a = -turn;
+                auto ry = [&](double t) { return cy + ch / 2 + (float)(ch / 2 * sin(t)); };
+                if (a - da > -M_PI / 2 && a + da < M_PI / 2) {
+                    const float y0 = ry(a - da), ym = ry(a), y1 = ry(a + da);
+                    const float x0 = cx + 2, xw = cw - 4;
+                    grad(x0, y0, xw, ym - y0, 0x050506, 0x18181a);               // upper wall, in shadow
+                    grad(x0, ym, xw, y1 - ym, 0x1c1c1e, 0x4a4a4e);               // lower wall, catching the light
+                    fill((int)x0, (int)y1, (int)xw, 1, 0x6a6a6f);                // its lit edge
+                    grad(x0, y0, 2, y1 - y0, 0x80000000, 0x00000000, true);
+                    grad(x0 + xw - 2, y0, 2, y1 - y0, 0x00000000, 0x80000000, true);
+                }
+                // legend, in the panel's lettering
+                ui.draw(UiText::SMALL, c.label, cx + cw / 2, cy + ch + 10, 0xd2d3d5, 0, 1);
+            }
+
+            // keys: ivory white keys with a front lip, glossy black keys with a sloped front
+            fill(KB_X - 4, KB_Y, KB_W + 8, KB_H + 4, 0x0b0b0c);             // between and under the keys
+            const int LIP = 9;
+            {   // (the keys are laid out on the screen's pixels: see key_rectf)
+                SDL_Rect vp; SDL_RenderGetViewport(R, &vp);
+                float sx, sy; SDL_RenderGetScale(R, &sx, &sy);
+                kb_sx = sx; kb_vx = (float)vp.x;
+            }
+            const float px1 = 1.0f / (kb_sx > 0 ? kb_sx : 1.0f);              // one screen pixel
+            for (int k = 0; k < KEYS; k++) {
+                if (is_black(k)) continue;
+                SDL_FRect r = key_rectf(k);
+                const bool dn = kb_down[k] || mnote[k];
+                const float x = r.x, y = r.y, w = r.w, h = r.h;
+                if (!dn) {
+                    grad(x, y, w, h - LIP, 0xd8d4c8, 0xf1eee5);
+                    fillf(x, y + h - LIP, w, 1, 0xfbf9f3);                        // edge of the top
+                    grad(x, y + h - LIP + 1, w, LIP - 1, 0xe0ddd2, 0xa9a598);     // front face
+                    fillf(x, y, px1, h - LIP, 0xf7f5ee);
+                    fillf(x + w - px1, y, px1, h - LIP, 0xc2beb2);
+                } else {
+                    // pushed down: the top tilts away from the light and less of the front shows
+                    grad(x, y, w, h - 4, 0xaaa699, 0xc9c5b9);
+                    fillf(x, y + h - 4, w, 1, 0xdedbd1);
+                    grad(x, y + h - 3, w, 3, 0xbab6aa, 0x8f8b80);
+                    grad(x, y, 3, h - 4, 0x60000000, 0x00000000, true);
+                    grad(x + w - 3, y, 3, h - 4, 0x00000000, 0x60000000, true);
+                }
+                if (k % 12 == 0) {
+                    char n[8]; snprintf(n, sizeof n, "C%d", k / 12 + 2);
+                    ui.draw(UiText::SMALL, n, x + w / 2, y + h - LIP - 17, dn ? 0x8e8a80 : 0xb3afa4, 0, 1);
+                }
+            }
+            for (int k = 0; k < KEYS; k++) {
+                if (!is_black(k)) continue;
+                SDL_FRect r = key_rectf(k);
+                const bool dn = kb_down[k] || mnote[k];
+                const float x = r.x, y = r.y, w = r.w, h = r.h;
+                if (!dn) grad(x + 1, y + h, w - 1, 6, 0x60000000, 0x00000000);       // shadow on the white keys
+                grad(x + w, y + 14, 3, h - 14, 0x38000000, 0x00000000, true);
+                fillf(x, y, w, h, 0x050505);
+                const float bev = dn ? 6 : 15;                                 // sloped front
+                const float sx = x + 3, sw = w - 6, top_h = h - bev - 3;
+                grad(x, y, 3, h - 2, 0x2b2b2d, 0x1d1d1f, false);                // left side, catching light
+                grad(sx, y, sw, top_h, dn ? 0x222225 : 0x151516, dn ? 0x343438 : 0x1e1e20);
+                fillf(sx + 1, y, px1, top_h, dn ? 0x38383b : 0x303033);         // gloss along the top
+                grad(sx, y + top_h, sw, bev, dn ? 0x2c2c2f : 0x343437, 0x101011);
+                fillf(sx, y + top_h, sw, 1, dn ? 0x48484c : 0x5a5a5f);
+                fillf(x + 1, y + h - 2, w - 2, 2, 0x0e0e0f);
+            }
+            // the rail over the back of the keys, and its shadow
+            grad(KB_X - 4, STRIP_Y + 6, KB_W + 8, KB_Y + 4 - (STRIP_Y + 6), 0x202124, 0x0c0c0d);
+            fill(KB_X - 4, KB_Y + 4, KB_W + 8, 1, 0x2e2f33);
+            grad(KB_X, KB_Y + 5, KB_W, 12, 0x90000000, 0x00000000);
 
         }
 
@@ -1634,21 +2353,28 @@ int main(int argc, char **argv) {
             if (tt != shown_title) { SDL_SetWindowTitle(win, tt.c_str()); shown_title = tt; }
         }
         // transient messages (disk inserted, ejected...): a small box over the bottom of the window
-        if (!status.empty() && t - status_t < 3500) {
-            std::string msg = ui.fit(UiText::BODY, status, W - 200.0f);
-            float mw = ui.width(UiText::BODY, msg) + 36;
-            int bx = (int)((W - mw) / 2), by = H_cur - 46, bh = 30;
+        // (in the large bold face, easier to read over the panel; long messages stay up longer)
+        if (!status.empty() && t - status_t < std::max<Uint32>(3500, 70 * (Uint32)status.size())) {
+            std::string msg = ui.fit(UiText::TITLE, status, W - 120.0f);
+            float mw = ui.width(UiText::TITLE, msg) + 40;
+            const int bh = (int)ui.line(UiText::TITLE) + 12;
+            int bx = (int)((W - mw) / 2), by = H_cur - bh - 14;
             SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_BLEND);
             SDL_SetRenderDrawColor(R, 8, 9, 10, 225); SDL_Rect bxr{bx, by, (int)mw, bh}; SDL_RenderFillRect(R, &bxr);
             SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_NONE);
             frame(bx, by, (int)mw, bh, 0x3a3b3f);
-            ui.draw(UiText::BODY, msg, bx + 18.0f, by + 7.0f, 0xe6e7e9);
+            ui.draw(UiText::TITLE, msg, bx + 20.0f, by + 6.0f, 0xf2f3f5);
+            ui.draw(UiText::TITLE, msg, bx + 20.7f, by + 6.0f, 0xf2f3f5);   // (twice, half a pixel apart: AGA Rasheeq's strokes are thin)
         }
 
         // options page: same look as the ASR-10 faceplate (dark grey metal, white legends, blue section
         // names and rules like "Mode" / "Input Level", fields like the display window, dark buttons)
         if (opts_open) {
-            const uint32_t LEG = 0xd2d3d5, LEG_DIM = 0xb4b6ba, PURPLE = 0x3f9bd0, YELLOW = 0xd8b25a, VFD = 0x6ff5ea, VFD_DIM = 0x3fa39b;
+            // the accent and the field text follow the display colour (View > Colour)
+            const DisplayColour &dcol = display_colour(cfg.colour);
+            auto dimc = [](uint32_t c, float k) { uint32_t r = 0; for (int s = 0; s <= 16; s += 8) r |= (uint32_t)(((c >> s) & 255) * k + 0.5f) << s; return r; };
+            const uint32_t LEG = 0xd2d3d5, LEG_DIM = 0xb4b6ba, PURPLE = dcol.accent, YELLOW = 0xd8b25a, VFD = dcol.vfd,
+                           VFD_DIM = dcol.vfd == 0x6ff5ea ? 0x3fa39b : dimc(dcol.vfd, 0.64f);
             auto vgrad = [&](int x, int y, int w, int h, uint32_t a, uint32_t b) {
                 for (int i = 0; i < h; i++) {
                     float t = h > 1 ? (float)i / (h - 1) : 0;
@@ -1664,6 +2390,62 @@ int main(int argc, char **argv) {
             SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_BLEND);
             SDL_SetRenderDrawColor(R, 0, 0, 0, 165); SDL_Rect all{0, 0, W, H_cur}; SDL_RenderFillRect(R, &all);
             SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_NONE);
+            if (oex_mode) {
+            // ---- the OEX-6sr: black box, white legends, the AUX outputs chosen under their legends
+            const uint32_t INK = 0xe8e8e5;
+            fill(XX - 4, XY - 4, XW + 8, XH + 14, 0x040405);
+            vgrad(XX, XY, XW, XH, 0x1d1e21, 0x111214);
+            for (int yy = XY + 2; yy < XY + XH; yy += 2) {        // fine grain of the paint
+                uint32_t hsh = (uint32_t)yy * 2654435761u;
+                if ((hsh >> 28) < 2) fill(XX, yy, XW, 1, 0x1a1b1e);
+            }
+            fill(XX, XY, XW, 2, 0x3c3d41); fill(XX, XY, 1, XH, 0x2a2b2e); fill(XX + XW - 1, XY, 1, XH, 0x0c0c0d);
+            vgrad(XX, XY + XH, XW, 9, 0x0e0e10, 0x040405);         // the front edge of the box
+            // Multiplexed Input, with the note under it (sizes and places as printed on the box;
+            // y given for the top of the capitals: AGA Rasheeq's capitals start 0.25 em under the line top)
+            auto cap = [&](UiText::Face f, const char *t, float u, float v, int align) {
+                const float em = f == UiText::OEX ? 29.0f : 22.0f;
+                ui.draw(f, t, oxp(u), oyp(v) - 0.25f * em, INK, 0, align);
+            };
+            cap(UiText::OEX, "Multiplexed", 218, 42, 1);
+            cap(UiText::OEX, "Input", 218, 67, 1);
+            {   // the pointing hand, just before "Connect", on the middle of its capitals
+                const float lx = oxp(216) - ui.width(UiText::OEX_NOTE, "Connect Multiplexed Input") / 2;
+                ui.draw(UiText::OEX_NOTE, "\u261e", lx - 10 - ui.width(UiText::OEX_NOTE, "\u261e"), oyp(123) - 0.25f * 22, INK);
+            }
+            cap(UiText::OEX_NOTE, "Connect Multiplexed Input", 216, 123, 1);
+            cap(UiText::OEX_NOTE, "to the Output Expander jack", 216, 142.5f, 1);
+            cap(UiText::OEX_NOTE, "of your ENSONIQ unit.", 216, 161, 1);
+            {   // what feeds it: the main unit's outputs
+                std::string dev = edit.audio_out.empty() ? std::string("default output device") : edit.audio_out;
+                ui.draw(UiText::SMALL, ui.fit(UiText::SMALL, dev, 260 * XS), oxp(216), oyp(205), 0x9c9ea2, 0, 1);
+                int mp = edit.main_pair;
+                std::string mains = "Main: outputs " + std::to_string(mp * 2 + 1) + "-" + std::to_string(mp * 2 + 2);
+                ui.draw(UiText::SMALL, mains, oxp(216), oyp(205) + 18, 0x9c9ea2, 0, 1);
+            }
+            // AUX 1-3: Left / Right over a rule, the name under it, and the output pair
+            for (int a = 0; a < 3; a++) {
+                const float cx = OEX_CX[a];
+                cap(UiText::OEX, "Left", cx - 75, 50, 1);
+                cap(UiText::OEX, "Right", cx + 82, 50, 1);
+                fill((int)oxp(cx - 109), (int)oyp(89), (int)(233 * XS), 2, INK);
+                char nm[8]; snprintf(nm, sizeof nm, "AUX %d", a + 1);
+                cap(UiText::OEX, nm, cx, 97, 1);
+                const int row = O_AUX1 + a;
+                SDL_Rect f = field_rect(row);
+                const bool focus = opt_cur == row;
+                ui.draw(UiText::SMALL, "Output", f.x + f.w / 2.0f, f.y - 20.0f, 0x9c9ea2, 0, 1);
+                fill(f.x - 2, f.y - 2, f.w + 4, f.h + 4, focus ? PURPLE : 0x2b2c2f);
+                fill(f.x, f.y, f.w, f.h, 0x040506);
+                const std::string &v = rows[row].items.empty() ? std::string() : rows[row].items[rows[row].sel];
+                ui.draw(UiText::BODY, ui.fit(UiText::BODY, v, f.w - 30.0f), f.x + 8.0f, f.y + 3.0f, VFD);
+                tri_down(f.x + f.w - 12.0f, f.y + f.h / 2.0f, 5, VFD_DIM);
+            }
+            // the user's own pictures for the box (faceplate/oex.png), if there are any
+            oex_face.draw(R, SDL_Rect{ XX, XY, XW, XH });
+            ui.draw(UiText::SMALL, "Choose where each AUX output goes  ·  the choice is used at once  ·  Esc or a click outside the box: close",
+                    W / 2.0f, XY + XH + 16.0f, 0x8a8c90, 0, 1);
+            } else {
             // the plate
             fill(OX - 3, OY - 3, OW + 6, OH + 7, 0x050506);
             vgrad(OX, OY, OW, OH, 0x2b2c30, 0x1d1e21);
@@ -1674,8 +2456,8 @@ int main(int argc, char **argv) {
             }
             fill(OX, OY, OW, 1, 0x4a4c51); fill(OX, OY + OH - 1, OW, 1, 0x0b0b0c);
             // title, letter-spaced like "DIGITAL SAMPLING WORKSTATION", with purple rules
-            float tw = ui.width(UiText::TITLE, "Options  ·  Audio, MIDI, SCSI and display", 1);
-            ui.draw(UiText::TITLE, "Options  ·  Audio, MIDI, SCSI and display", OX + OW / 2.0f, OY + 18, PURPLE, 1, 1);
+            float tw = ui.width(UiText::TITLE, "Settings  ·  Audio, MIDI, disks and folders", 1);
+            ui.draw(UiText::TITLE, "Settings  ·  Audio, MIDI, disks and folders", OX + OW / 2.0f, OY + 18, PURPLE, 1, 1);
             fill(OX + 36, OY + 30, (int)(OW / 2.0f - tw / 2 - 56), 2, PURPLE);
             fill((int)(OX + OW / 2.0f + tw / 2 + 20), OY + 30, (int)(OW / 2.0f - tw / 2 - 56), 2, PURPLE);
             // sections and rows
@@ -1684,7 +2466,7 @@ int main(int argc, char **argv) {
                 float sw = ui.width(UiText::BODY, sc.title, 0.3f);
                 ui.draw(UiText::BODY, sc.title, (float)x0, sc.y + 5, PURPLE, 0.3f);
                 fill((int)(x0 + sw + 12), sc.y + 14, (int)(w0 - sw - 12), 1, PURPLE);
-                for (int row = sc.first; row <= sc.last; row++) {
+                for (int row : sc.rows) {
                     SDL_Rect f = field_rect(row);
                     bool focus = row == opt_cur;
                     ui.draw(UiText::BODY, rows[row].label, (float)x0, f.y + 3, focus ? 0xffffff : LEG_DIM);
@@ -1724,6 +2506,7 @@ int main(int argc, char **argv) {
                 fill(r.x, r.y, r.w, 1, 0x4a4c51);
                 fill(r.x, r.y + r.h - 1, r.w, 1, 0x3a3b3e);
             }
+            }   // (options page)
             // the open list, last so it covers everything
             if (drop_row >= 0) {
                 SDL_Rect d = drop_rect();
@@ -1746,11 +2529,123 @@ int main(int argc, char **argv) {
             }
         }
 
+        // ---- SCSI windows: drives list, and the progress of a new drive over everything
+        if (phys.open || job.open) {
+            const DisplayColour &dc = display_colour(cfg.colour);
+            const uint32_t INK = 0xe6e7e9, DIM = 0x9a9ca0, ACC = dc.accent, OK = 0x80e080, BAD = 0xff8070;
+            auto box = [&](int x, int y, int w, int h) {
+                SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_BLEND);
+                SDL_SetRenderDrawColor(R, 0, 0, 0, 150); SDL_Rect all{ 0, 0, W, H_cur }; SDL_RenderFillRect(R, &all);
+                SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_NONE);
+                fill(x - 3, y - 3, w + 6, h + 7, 0x050506);
+                grad((float)x, (float)y, (float)w, (float)h, 0x2b2c30, 0x1d1e21);
+                fill(x, y, w, 1, 0x4a4c51);
+            };
+            auto button = [&](const SDL_Rect &r, const char *t, bool on) {
+                fill(r.x - 1, r.y - 1, r.w + 2, r.h + 3, 0x060607);
+                grad((float)r.x, (float)r.y, (float)r.w, (float)r.h, on ? 0x3a3b40 : 0x232427, on ? 0x1f2023 : 0x1a1b1d);
+                fill(r.x, r.y, r.w, 1, on ? 0x56585d : 0x2c2d30);
+                ui.draw(UiText::BODY, t, r.x + r.w / 2.0f, r.y + (r.h - ui.line(UiText::BODY)) / 2.0f, on ? INK : 0x66686c, 0, 1);
+            };
+            auto mb_text = [](uint64_t b) {
+                char t[32];
+                if (b >= (1ull << 30)) snprintf(t, sizeof t, "%.1f GB", b / 1073741824.0); else snprintf(t, sizeof t, "%.0f MB", b / 1048576.0);
+                return std::string(t);
+            };
+            if (phys.open) {
+                box(PBX, PBY, PBW, PBH);
+                ui.draw(UiText::TITLE, "SCSI drives", PBX + 30.0f, PBY + 14.0f, ACC);
+                ui.draw(UiText::BODY, "On the SCSI bus", PBX + 30.0f, PBY + 44.0f, ACC, 0.3f);
+                fill(PBX + 30, PBY + 62, PBW - 60, 1, ACC);
+                for (int i = 0; i < 8; i++) {
+                    const int y = PBY + 66 + i * 23;
+                    char idt[8]; snprintf(idt, sizeof idt, "ID %d", i);
+                    ui.draw(UiText::BODY, idt, PBX + 34.0f, y + 1.0f, DIM);
+                    std::string d;
+                    bool have = false;
+                    if (i == 3) d = "the ASR-10 itself";
+                    else if (m.scsi.dev[i]) {
+                        have = true;
+                        const ScsiDevice &dv = *m.scsi.dev[i];
+                        d = std::string(dv.type == ScsiDevice::CD ? "CD-ROM  " : "Disk  ") + mb_text(dv.bytes) + "  " + dv.path + (dv.readonly ? "  (read-only)" : "");
+                    } else d = "-";
+                    ui.draw(UiText::BODY, ui.fit(UiText::BODY, d, PBW - 260.0f), PBX + 90.0f, y + 1.0f, have ? INK : 0x6a6c70);
+                    if (have) button(bus_btn(i), "Unmount", true);
+                }
+                ui.draw(UiText::BODY, "Physical drives of this computer (read-only; only Ensoniq disks can be mounted)", PBX + 30.0f, PBY + 266.0f, ACC, 0.3f);
+                fill(PBX + 30, PBY + 284, PBW - 60, 1, ACC);
+                std::vector<RawDisk::Info> l;
+                { std::lock_guard<std::mutex> g(phys.mx); l = phys.list; }
+                if (phys.busy) ui.draw(UiText::BODY, "Looking for drives...  (a CD drive can take a few seconds to spin up)", PBX + 34.0f, PBY + 292.0f, DIM);
+                else if (phys.scanned && l.empty()) ui.draw(UiText::BODY, "No drives found", PBX + 34.0f, PBY + 292.0f, DIM);
+                for (int j = 0; !phys.busy && j < PROWS && phys_top + j < (int)l.size(); j++) {
+                    const RawDisk::Info &in = l[phys_top + j];
+                    const int y = PY0 + j * PROW_H;
+                    if (j & 1) fill(PBX + 30, y, PBW - 60, PROW_H, 0x232427);
+                    ui.draw(UiText::BODY, ui.fit(UiText::BODY, in.name, 330), PBX + 34.0f, y + 6.0f, INK);
+                    if (in.bytes) ui.draw(UiText::BODY, mb_text(in.bytes), PBX + 380.0f, y + 6.0f, DIM);
+                    std::string st; uint32_t sc = DIM;
+                    bool there = false;
+                    for (auto &d : m.scsi.dev) if (d && d->path == in.path) there = true;
+                    if (!in.problem.empty()) { st = in.problem; sc = 0xffc060; }
+                    else if (in.ensoniq) { st = "Ensoniq disk" + (in.label.empty() ? std::string() : " \"" + in.label + "\"") + (there ? "  -  mounted" : ""); sc = OK; }
+                    else st = "not an Ensoniq disk";
+                    ui.draw(UiText::BODY, ui.fit(UiText::BODY, st, PBW - 640.0f), PBX + 470.0f, y + 6.0f, sc);
+                    if (in.ensoniq && in.problem.empty()) button(phys_btn(j), there ? "Mounted" : "Mount", !there);
+                }
+                if ((int)l.size() > PROWS) {
+                    char t[64]; snprintf(t, sizeof t, "%d-%d of %d  (mouse wheel: more)", phys_top + 1, std::min((int)l.size(), phys_top + PROWS), (int)l.size());
+                    ui.draw(UiText::SMALL, t, PBX + 34.0f, PY0 + PROWS * PROW_H + 4.0f, DIM);
+                }
+                if (!phys.msg.empty()) ui.draw(UiText::BODY, ui.fit(UiText::BODY, phys.msg, PBW - 330.0f), PBX + 30.0f, PBY + PBH - 38.0f, phys.msg_err ? BAD : OK);
+#if defined(_WIN32)
+                else ui.draw(UiText::SMALL, "Hard disks and SD/USB drives need the emulator run as administrator; CD drives do not.", PBX + 30.0f, PBY + PBH - 34.0f, DIM);
+#elif defined(__APPLE__)
+                else ui.draw(UiText::SMALL, "Most drives need administrator rights to be read directly.", PBX + 30.0f, PBY + PBH - 34.0f, DIM);
+#endif
+                button(btn_rescan, "Rescan", !phys.busy);
+                button(btn_pclose, "Close", true);
+            }
+            if (job.open) {
+                box(JBX, JBY, JBW, JBH);
+                const int st = job.state;
+                std::string title = "New SCSI drive: " + job.name + (job.id >= 0 ? "  (HD" + std::to_string(job.id) + ".img)" : "");
+                ui.draw(UiText::TITLE, title, JBX + 28.0f, JBY + 16.0f, ACC);
+                if (!job.path.empty()) ui.draw(UiText::SMALL, ui.fit(UiText::SMALL, job.path, JBW - 56.0f), JBX + 28.0f, JBY + 46.0f, DIM);
+                const SDL_Rect bar{ JBX + 28, JBY + 74, JBW - 56, 20 };
+                const double p = st == 2 ? 1.0 : job.progress.load();
+                fill(bar.x - 1, bar.y - 1, bar.w + 2, bar.h + 2, 0x050506);
+                fill(bar.x, bar.y, bar.w, bar.h, 0x101113);
+                int pw = (int)(bar.w * std::clamp(p, 0.0, 1.0));
+                if (pw > 0) grad((float)bar.x, (float)bar.y, (float)pw, (float)bar.h, st == 3 ? 0xa04a40 : dc.vfd, st == 3 ? 0x6a2a24 : ACC);
+                char pc[16]; snprintf(pc, sizeof pc, "%d %%", (int)(p * 100 + 0.5));
+                ui.draw(UiText::BODY, pc, bar.x + bar.w / 2.0f, bar.y + 2.0f, 0xffffff, 0, 1);
+                if (st == 1) ui.draw(UiText::BODY, job.cancel ? "Cancelling..." : "Writing the formatted drive...", JBX + 28.0f, JBY + 106.0f, INK);
+                else if (st == 2 && job.finished) {
+                    ui.draw(UiText::BOLD, "Done", JBX + 28.0f, JBY + 104.0f, OK);
+                    ui.draw(UiText::SMALL, ui.fit(UiText::SMALL, job.result, JBW - 56.0f), JBX + 28.0f, JBY + 124.0f, INK);
+                } else if (st == 3) {
+                    ui.draw(UiText::BOLD, job.result == "Cancelled" ? "Cancelled" : "The drive could not be created", JBX + 28.0f, JBY + 104.0f, BAD);
+                    if (job.result != "Cancelled") ui.draw(UiText::SMALL, ui.fit(UiText::SMALL, job.result, JBW - 56.0f), JBX + 28.0f, JBY + 124.0f, INK);
+                }
+                button(btn_job, st == 1 ? "Cancel" : "Close", st == 1 ? !job.cancel : job.finished);
+            }
+        }
+
+        if (scsi_open) {
+            spage.draw(R, ui, SDL_Rect{ 24, 16, W - 48, H_cur - 32 }, bus_paths, 3, display_colour(cfg.colour).accent, mouse_x, mouse_y);
+        }
+        if (floppy_open) {
+            fpage.draw(R, ui, SDL_Rect{ 24, 16, W - 48, H_cur - 32 }, has_disk ? disk_path : std::string(), display_colour(cfg.colour).accent, mouse_x, mouse_y);
+        }
         if (shot_at == -2) {
-            SDL_Surface *sf = SDL_CreateRGBSurfaceWithFormat(0, W, H_cur, 32, SDL_PIXELFORMAT_ARGB8888);
-            int ow, oh; SDL_GetRendererOutputSize(R, &ow, &oh);
-            if (ow == W && oh == H_cur && SDL_RenderReadPixels(R, nullptr, SDL_PIXELFORMAT_ARGB8888, sf->pixels, sf->pitch) == 0)
+            int ow, oh; SDL_GetRendererOutputSize(R, &ow, &oh);      // (the window's real pixels)
+            SDL_Surface *sf = SDL_CreateRGBSurfaceWithFormat(0, ow, oh, 32, SDL_PIXELFORMAT_ARGB8888);
+            SDL_RenderSetLogicalSize(R, 0, 0);
+            SDL_Rect all{ 0, 0, ow, oh };
+            if (SDL_RenderReadPixels(R, &all, SDL_PIXELFORMAT_ARGB8888, sf->pixels, sf->pitch) == 0)
                 SDL_SaveBMP(sf, shot_path.c_str());
+            SDL_RenderSetLogicalSize(R, W, H_cur);
             SDL_FreeSurface(sf);
             shot_at = -1;
         }
@@ -1759,9 +2654,12 @@ int main(int argc, char **argv) {
     }
     stop = true;
     emu.join();
+    job.cancel = true; if (job.th.joinable()) job.th.join();     // (a drive being written is removed)
+    if (phys.th.joinable()) phys.th.join();
     rec.finish();                                   // a recording in progress is kept
     aio.close();
     midi.close();
+    safe.disarm();
     {
         std::lock_guard<std::mutex> g(mmx);
         save_disk();

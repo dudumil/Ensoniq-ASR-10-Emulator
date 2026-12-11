@@ -97,11 +97,13 @@ LcdRenderer::~LcdRenderer() {
     for (auto *t : legc) if (t) SDL_DestroyTexture(t);
     for (auto *t : legs) if (t) SDL_DestroyTexture(t);
     for (auto *t : inv) if (t) SDL_DestroyTexture(t);
+    for (auto *t : box) if (t) SDL_DestroyTexture(t);
     for (auto *t : big_g) if (t) SDL_DestroyTexture(t);
     for (auto *t : cur_g) if (t) SDL_DestroyTexture(t);
     for (auto *t : legc_g) if (t) SDL_DestroyTexture(t);
     for (auto *t : legs_g) if (t) SDL_DestroyTexture(t);
     for (auto *t : inv_g) if (t) SDL_DestroyTexture(t);
+    for (auto *t : box_g) if (t) SDL_DestroyTexture(t);
     for (SDL_Texture *t : { meter, meter_g }) if (t) SDL_DestroyTexture(t);
 }
 
@@ -144,6 +146,11 @@ bool LcdRenderer::init(SDL_Renderer *r) {
         };
         inv[i] = dots_texture(R, len * 8, 8, fi); inv_g[i] = dots_texture(R, len * 8, 8, fi, true);
         if (!inv[i] || !inv_g[i]) return false;
+        // the same box with its letters filled in (a blinking mode legend when its letters are off): one solid
+        // block of pixels, not the box with letter dots drawn over its holes (that left traces of the word)
+        auto ff = [](int, int) { return true; };
+        box[i] = dots_texture(R, len * 8, 8, ff); box_g[i] = dots_texture(R, len * 8, 8, ff, true);
+        if (!box[i] || !box_g[i]) return false;
     }
     return true;
 }
@@ -176,8 +183,30 @@ int left_rank(const char *t, bool &bottom_only) {
 }
 }
 
+void LcdRenderer::set_colour(uint32_t lit, bool original) {
+    original_ = original;
+    if (original) return;
+    auto mix = [](uint32_t c, float k, uint32_t base) {      // base + k * c, per channel
+        uint32_t r = 0;
+        for (int sh = 0; sh <= 16; sh += 8) {
+            float v = ((base >> sh) & 255) + ((c >> sh) & 255) * k;
+            r |= (uint32_t)std::min(255.0f, v + 0.5f) << sh;
+        }
+        return r;
+    };
+    text_ = lit;
+    // black glass with a trace of the backlight colour, a little brighter towards the top right
+    back_[0] = mix(lit, 0.045f, 0x050506); back_[1] = mix(lit, 0.07f, 0x050506);
+    back_[2] = mix(lit, 0.03f, 0x040405); back_[3] = mix(lit, 0.055f, 0x050506);
+    grid_ = mix(lit, 0.10f, 0x060607);                     // the gaps between the lit pixels
+    edge_ = mix(lit, 0.22f, 0x0a0a0b);
+}
+
 void LcdRenderer::draw(const Panel &p, float x, float y, uint32_t ticks, float s) {
     if (!R) return;
+    const uint32_t T_TEXT = original_ ? TEXT : text_, T_GRID = original_ ? 0x7a63e0 : grid_;
+    const uint32_t B_TL = original_ ? BACK_TL : back_[0], B_TR = original_ ? BACK_TR : back_[1],
+                   B_BL = original_ ? BACK_BL : back_[2], B_BR = original_ ? BACK_BR : back_[3];
     SDL_BlendMode old; SDL_GetRenderDrawBlendMode(R, &old);
     SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_BLEND);
     const bool blink = (ticks / 250) & 1;
@@ -186,11 +215,11 @@ void LcdRenderer::draw(const Panel &p, float x, float y, uint32_t ticks, float s
     {
         auto col = [](uint32_t c) { return SDL_Color{ (Uint8)(c >> 16), (Uint8)(c >> 8), (Uint8)c, 255 }; };
         SDL_Vertex v[4] = {
-            { { x, y }, col(BACK_TL), { 0, 0 } }, { { x + WIDTH * s, y }, col(BACK_TR), { 0, 0 } },
-            { { x, y + HEIGHT * s }, col(BACK_BL), { 0, 0 } }, { { x + WIDTH * s, y + HEIGHT * s }, col(BACK_BR), { 0, 0 } } };
+            { { x, y }, col(B_TL), { 0, 0 } }, { { x + WIDTH * s, y }, col(B_TR), { 0, 0 } },
+            { { x, y + HEIGHT * s }, col(B_BL), { 0, 0 } }, { { x + WIDTH * s, y + HEIGHT * s }, col(B_BR), { 0, 0 } } };
         const int idx[6] = { 0, 1, 2, 1, 3, 2 };
         SDL_RenderGeometry(R, nullptr, v, 4, idx, 6);
-        colour(R, 0x4a3a9a, 120);
+        colour(R, original_ ? 0x4a3a9a : edge_, 120);
         SDL_FRect b{ x, y, WIDTH * s, HEIGHT * s }; SDL_RenderDrawRectF(R, &b);
     }
 
@@ -251,9 +280,9 @@ void LcdRenderer::draw(const Panel &p, float x, float y, uint32_t ticks, float s
     float sx = 1, sy = 1; SDL_RenderGetScale(R, &sx, &sy);
     const float gridA = std::min(0.8f, std::max(0.0f, (u * sx - 2.2f) / 3.5f));
     auto blit = [&](SDL_Texture *solid, SDL_Texture *grid, const SDL_FRect &d) {
-        tint(solid, TEXT); SDL_RenderCopyF(R, solid, nullptr, &d);
+        tint(solid, T_TEXT); SDL_RenderCopyF(R, solid, nullptr, &d);
         if (gridA > 0.02f) {
-            SDL_SetTextureColorMod(grid, 0x7a, 0x63, 0xe0); SDL_SetTextureAlphaMod(grid, (Uint8)(gridA * 255));
+            tint(grid, T_GRID); SDL_SetTextureAlphaMod(grid, (Uint8)(gridA * 255));
             SDL_RenderCopyF(R, grid, nullptr, &d);
         }
     };
@@ -261,8 +290,12 @@ void LcdRenderer::draw(const Panel &p, float x, float y, uint32_t ticks, float s
     auto draw_legend = [&](int idx, float px, int row, bool inverted, bool letters, int ytop = -1) {   // px = left edge in LCD pixels
         const char *t = VFD_LEGENDS[idx].text;
         const float lx = x + px * u, ly = y + (float)(ytop >= 0 ? ytop : LEG_ROW0 + LEG_STEP * row) * u;
-        if (inverted) blit(inv[idx], inv_g[idx], SDL_FRect{ lx, ly, legend_w(t), 8 * u });
-        if (!inverted || !letters) {                         // (an inverted box without its letters: they are filled in)
+        if (inverted) {                                       // the box: letters cut out, or (blink off) filled in
+            if (letters) blit(inv[idx], inv_g[idx], SDL_FRect{ lx, ly, legend_w(t), 8 * u });
+            else blit(box[idx], box_g[idx], SDL_FRect{ lx, ly, legend_w(t), 8 * u });
+            return;
+        }
+        {
             for (size_t i = 0; t[i]; i++) {
                 int k = t[i] - 'A'; if (k < 0 || k >= 26) continue;
                 SDL_FRect d{ lx + (float)(1 + i * 8) * u, ly + u, 8 * u, 6 * u };
@@ -289,12 +322,12 @@ void LcdRenderer::draw(const Panel &p, float x, float y, uint32_t ticks, float s
         SDL_Texture *tx = nullptr, *tg = nullptr;
         const int gi = (ch >= 0x20 && ch < 0x60) ? ch - 0x20 : 0;
         if ((p.attr[i] & 4) && !blink) continue;                            // blinking text ($60 0): off with the annunciators
-        if (p.attr[i] & 3) {                                                // selected field / edit cursor: inverted
+        if (p.attr[i] & 11) {                                               // selected field / edit cursor: inverted
             SDL_FRect d{ cx, cy - u, 8 * u, 16 * u };
             blit(cur[gi], cur_g[gi], d);
             continue;
         }
-        if (ch == ' ' && i < p.meter) { tx = meter; tg = meter_g; }          // level meter: a lit bar
+        if (p.meter_cell(i)) { if (i < p.meter) { tx = meter; tg = meter_g; } }   // level meter: a lit bar
         else if (ch > ' ' && ch < 0x60) { tx = big[ch - 0x20]; tg = big_g[ch - 0x20]; }
         if (tx) blit(tx, tg, SDL_FRect{ cx, cy - u, 8 * u, 16 * u });
     }

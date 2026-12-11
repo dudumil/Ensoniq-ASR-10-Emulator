@@ -20,13 +20,13 @@ option(ASR10_ASIO "ASIO audio driver support on Windows (Steinberg ASIO SDK file
 
 # --- Musashi 68000 core (pre-generated m68kops.c is included)
 add_library(musashi STATIC
-  musashi/m68kcpu.c musashi/m68kops.c musashi/m68kdasm.c musashi/softfloat/softfloat.c)
+  musashi/m68kcpu.c musashi/m68kstate.c musashi/m68kops.c musashi/m68kdasm.c musashi/softfloat/softfloat.c)
 target_include_directories(musashi PUBLIC musashi musashi/softfloat src)
 
 # --- machine core
 add_library(asr10core STATIC
   src/asr10.cpp src/dac_out.cpp src/m68302.cpp src/duart.cpp src/fdc.cpp
-  src/es5506.cpp src/es5510.cpp src/panel.cpp src/scsi.cpp src/efe_disk.cpp)
+  src/es5506.cpp src/es5510.cpp src/panel.cpp src/scsi.cpp src/raw_disk.cpp src/efe_disk.cpp)
 target_include_directories(asr10core PUBLIC src musashi)
 target_link_libraries(asr10core PUBLIC musashi)
 
@@ -59,7 +59,7 @@ if(ASR10_GUI)
   else()
     find_package(SDL2 REQUIRED)
   endif()
-  add_executable(asr10 src/sdl_main.cpp src/vfd.cpp src/lcd.cpp src/rack_ui.cpp src/ui_text.cpp src/native_menu.cpp src/audio_io.cpp src/settings.cpp third_party/rtaudio/RtAudio.cpp)
+  add_executable(asr10 src/sdl_main.cpp src/faceplate.cpp src/floppy_page.cpp src/scsi_page.cpp src/sample_export.cpp src/vfd.cpp src/lcd.cpp src/rack_ui.cpp src/ui_text.cpp src/native_menu.cpp src/audio_io.cpp src/settings.cpp third_party/rtaudio/RtAudio.cpp)
   if(APPLE)
     # ASR-10.app: ROMs and the OS disk in Contents/Resources/roms, icon, microphone permission
     set_target_properties(asr10 PROPERTIES

@@ -13,17 +13,26 @@
 #include "es5506.h"
 #include "es5510.h"
 #include "dac_out.h"
+#include "adc_in.h"
 #include "panel.h"
 #include "scsi.h"
 
 class Asr10 {
 public:
+    void snap(struct StateIO &s);          // save states (state_io.h)
+    // Save states: the whole machine (not the ROM, not the disks: the floppy goes back in from its
+    // file, the SCSI drives stay as they are). load_state() refuses a state made with other ROMs.
+    std::vector<uint8_t> save_state();
+    std::vector<uint8_t> save_state_raw();                     // (the same in two steps: the copy, quick,
+    static std::vector<uint8_t> pack_state(const std::vector<uint8_t> &raw);   //  and the packing, done without the machine)
+    bool load_state(const std::vector<uint8_t> &data, std::string *why = nullptr);
     Asr10();
     bool load_rom(const std::string &lo, const std::string &hi);   // split 27C010 pair
     bool load_rom_interleaved(const std::string &path);
     bool load_rom_dir(const std::string &dir);                       // asr_lo/hi.bin or the original dump names
     void set_ram_mb(int mb);
     void reset();
+    bool rom_swapped = false;              // load_rom found the low and high EPROM files the wrong way round
 
     // run for the given number of CPU clocks
     void run(int64_t clocks);
@@ -81,7 +90,12 @@ public:
     float dig_peak[2] = { 0, 0 };      // S/PDIF input peaks (reset by the consumer)
 
     // MIDI in/out
-    void midi_in(uint8_t b) { duart.rx_byte(0, b); }
+    // MIDI In. Patch Select from another Ensoniq (controller 70: 0x40 left, 0x20 right) also works the
+    // ASR-10's own Patch Select lines, so that the edit pages show it (OO / XO / OX / XX) as with the
+    // buttons; the message still reaches the OS as MIDI
+    void midi_in(uint8_t b) { duart.rx_byte(0, b); watch_patch_select(b); }
+    uint8_t ps_status = 0, ps_ctl = 0; int ps_got = 0;
+    void watch_patch_select(uint8_t b);
     std::function<void(uint8_t)> midi_out;
 
     // audio: stereo float frames at native OTTO rate are resampled to out_rate
@@ -173,7 +187,10 @@ private:
     std::deque<float> input;
     std::atomic<size_t> in_count{0};
     double input_rate = 44100, in_pos = 0;
+    size_t in_floor = SIZE_MAX; uint32_t in_win = 0;   // (the input queue's low-water mark over the last ~0.25 s)
     float in_last_l = 0, in_last_r = 0;
+    adc::Reader in_adc;                // the AD1879's decimation filter (adc_in.h), on the clipped input
+    adc::Rng in_noise{1879};           // its noise
     bool otto_irq = false;
     bool drive_ready = false;
     bool lrclk = false;

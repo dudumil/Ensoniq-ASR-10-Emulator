@@ -82,9 +82,9 @@ endif()
 # ---------------------------------------------------------------- emulator core
 set(EMU ${CMAKE_CURRENT_SOURCE_DIR}/..)
 add_library(asr10core_pic STATIC
-  ${EMU}/musashi/m68kcpu.c ${EMU}/musashi/m68kops.c ${EMU}/musashi/m68kdasm.c ${EMU}/musashi/softfloat/softfloat.c
+  ${EMU}/musashi/m68kcpu.c ${EMU}/musashi/m68kstate.c ${EMU}/musashi/m68kops.c ${EMU}/musashi/m68kdasm.c ${EMU}/musashi/softfloat/softfloat.c
   ${EMU}/src/asr10.cpp ${EMU}/src/dac_out.cpp ${EMU}/src/m68302.cpp ${EMU}/src/duart.cpp ${EMU}/src/fdc.cpp
-  ${EMU}/src/es5506.cpp ${EMU}/src/es5510.cpp ${EMU}/src/panel.cpp ${EMU}/src/scsi.cpp ${EMU}/src/efe_disk.cpp ${EMU}/src/settings.cpp)
+  ${EMU}/src/es5506.cpp ${EMU}/src/es5510.cpp ${EMU}/src/panel.cpp ${EMU}/src/scsi.cpp ${EMU}/src/raw_disk.cpp ${EMU}/src/efe_disk.cpp ${EMU}/src/settings.cpp)
 target_include_directories(asr10core_pic PUBLIC ${EMU}/src ${EMU}/musashi ${EMU}/musashi/softfloat)
 set_target_properties(asr10core_pic PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -97,7 +97,8 @@ set(sources
   ${vst3sdk_SOURCE_DIR}/public.sdk/source/vst/vstsinglecomponenteffect.cpp)
 if(ASR10_VST_GUI)
   list(APPEND sources source/asr10_editor.cpp source/asr10_editor.h
-       ${EMU}/src/rack_offscreen.cpp ${EMU}/src/rack_ui.cpp ${EMU}/src/vfd.cpp ${EMU}/src/lcd.cpp)
+       ${EMU}/src/rack_offscreen.cpp ${EMU}/src/rack_ui.cpp ${EMU}/src/vfd.cpp ${EMU}/src/lcd.cpp
+       ${EMU}/src/ui_text.cpp ${EMU}/src/floppy_page.cpp ${EMU}/src/scsi_page.cpp)
 endif()
 
 smtg_add_vst3plugin(${target} ${sources})

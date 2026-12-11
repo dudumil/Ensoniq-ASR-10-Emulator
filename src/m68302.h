@@ -10,6 +10,7 @@
 
 class M68302 {
 public:
+    void snap(struct StateIO &s);          // save states (state_io.h)
     // callbacks to the system
     std::function<uint8_t(uint32_t)>        mem_read8;    // used by SDMA/IDMA and SCC buffer access
     std::function<void(uint32_t, uint8_t)>  mem_write8;

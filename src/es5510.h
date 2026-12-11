@@ -8,6 +8,7 @@
 
 class ES5510 {
 public:
+    void snap(struct StateIO &s);          // save states (state_io.h)
     static constexpr uint32_t DRAM_SIZE = 1 << 20;   // 16-bit words (ASR-10 has 256KB = 128K words, wraps)
     ES5510();
     void reset();
@@ -80,6 +81,7 @@ private:
     int16_t dol[2] = {0, 0};
     int dol_count = 0;
     uint64_t instr[160];
+    bool phaser_guard = false;    // the PHASER+DDL program is loaded (see run_frame())
     // the instructions decoded once (when written), for step()
     struct Dec { uint8_t aReg, bReg, cReg, dReg, op, alu_src, alu_dst, mac_src, mac_dst, ram_cycle, ram_access, acc, skippable, one_operand; uint16_t c_src, a_src, b1_src, mac_w, alu_w;
                  // for run_frame(): the RAM cycle is an I/O one; the result goes to a special register;

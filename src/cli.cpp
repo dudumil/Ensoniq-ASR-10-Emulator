@@ -41,6 +41,7 @@ static void write_wav(const char *path, const std::vector<float> &a, int rate) {
 
 int main(int argc, char **argv) {
     std::string rom_dir = "roms"; bool lo_set = false, hi_set = false;
+    double save_at = -1; std::string save_file, load_file;
     std::string lo = "roms/asr_lo.bin", hi = "roms/asr_hi.bin", disk, wav, aux_wav;
     bool m_aux_flag[3] = { true, true, true };   // AUX1-3 mixed into the main outputs
     double seconds = 10;
@@ -57,6 +58,8 @@ int main(int argc, char **argv) {
     std::vector<uint32_t> breaks;
     std::vector<std::pair<double, std::pair<int,int>>> keys;
     std::vector<std::pair<double, std::string>> inserts;
+    struct ScsiAt { double t; int id; std::string path; };
+    std::vector<ScsiAt> scsi_at;
     std::vector<std::pair<double, std::pair<int,int>>> raws;
     double trace_after = 0;
     uint32_t trace_pc = 0xffffffff; int trace_cnt = 0; bool tracing = false;
@@ -71,7 +74,6 @@ int main(int argc, char **argv) {
     bool di10 = false;
     std::string dig_wav;
     std::string in_wav; double in_wav_t = 0;
-    bool dac_ideal = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
@@ -82,7 +84,6 @@ int main(int argc, char **argv) {
         else if (a == "--seconds") seconds = atof(next().c_str());
         else if (a == "--aux-wav") { aux_wav = next(); for (auto &x : m_aux_flag) x = false; }
         else if (a == "--wav") wav = next();
-        else if (a == "--dac") dac_ideal = next() == "ideal";   // tda1541a (default) | ideal
         else if (a == "--ram") ram_mb = atoi(next().c_str());
         else if (a == "--trace-io") trace_io = true;
         else if (a == "--write-back") write_back = true;
@@ -131,11 +132,28 @@ int main(int argc, char **argv) {
         } else if (a == "--cc") {      // --cc time:controller:value[:channel]  MIDI control change
             double t; int c, v, ch = 1;
             if (sscanf(next().c_str(), "%lf:%d:%d:%d", &t, &c, &v, &ch) >= 3) midi.push_back({t, {(uint8_t)(0xb0 | ((ch - 1) & 15)), (uint8_t)c, (uint8_t)v}});
+        } else if (a == "--save-state") {   // --save-state time:file  (the machine's state at that time)
+            std::string v = next(); size_t c = v.find(':'); save_at = atof(v.substr(0, c).c_str()); save_file = v.substr(c + 1);
+        } else if (a == "--load-state") {   // --load-state file  (starts from a save state)
+            load_file = next();
+        } else if (a == "--sysex") {   // --sysex time:F0 0F 03 ... F7  (hex bytes into MIDI In)
+            std::string v = next(); size_t c = v.find(':');
+            std::vector<uint8_t> b; double t = atof(v.substr(0, c).c_str());
+            for (const char *q = v.c_str() + c + 1; *q; ) { char *e; unsigned long x = strtoul(q, &e, 16); if (e == q) { q++; continue; } b.push_back((uint8_t)x); q = e; }
+            midi.push_back({t, b});
+        } else if (a == "--syx") {     // --syx time:file.syx  (the file's bytes into MIDI In)
+            std::string v = next(); size_t c = v.find(':');
+            FILE *f = fopen(v.substr(c + 1).c_str(), "rb");
+            if (f) { std::vector<uint8_t> b; int x; while ((x = fgetc(f)) != EOF) b.push_back((uint8_t)x); fclose(f); midi.push_back({atof(v.substr(0, c).c_str()), b}); }
+            else fprintf(stderr, "cannot open %s\n", v.substr(c + 1).c_str());
         } else if (a == "--key") {   // --key time:note:vel:dur (panel keyboard, note 36..96)
             double t; int n, v; double d;
             if (sscanf(next().c_str(), "%lf:%d:%d:%lf", &t, &n, &v, &d) == 4) {
                 keys.push_back({t, {n, v}}); keys.push_back({t + d, {n, -v}});
             }
+        } else if (a == "--scsi-at") {  // time:id:path  (SCSI drive attached while running; an .efa/.efe goes on a temporary hard disk)
+            std::string v = next(); size_t c1 = v.find(':'), c2 = c1 == std::string::npos ? c1 : v.find(':', c1 + 1);
+            if (c2 != std::string::npos) scsi_at.push_back({ atof(v.substr(0, c1).c_str()), atoi(v.substr(c1 + 1, c2 - c1 - 1).c_str()), v.substr(c2 + 1) });
         } else if (a == "--insert") {  // time:path  (disk inserted while running)
             std::string v = next(); size_t c = v.find(':');
             if (c != std::string::npos) inserts.push_back({atof(v.substr(0, c).c_str()), v.substr(c + 1)});
@@ -150,7 +168,6 @@ int main(int argc, char **argv) {
         }
     }
     Asr10 m;
-    m.dac.set_model(dac_ideal ? DacOut::IDEAL : DacOut::TDA1541A);
     m.set_ram_mb(ram_mb);
     for (int i = 0; i < 3; i++) m.aux_to_main[i] = m_aux_flag[i];
     bool rom_ok = (lo_set || hi_set) ? m.load_rom(lo, hi) : (m.load_rom_dir(rom_dir) || m.load_rom(lo, hi));
@@ -231,8 +248,21 @@ int main(int argc, char **argv) {
     const int64_t slice = 16000;  // 1 ms
     int64_t total = (int64_t)(seconds * m.cpu_clock);
     std::string last0, last1;
+    if (!load_file.empty()) {
+        std::vector<uint8_t> d; FILE *f = fopen(load_file.c_str(), "rb");
+        if (f) { int x; while ((x = fgetc(f)) != EOF) d.push_back((uint8_t)x); fclose(f); }
+        std::string why;
+        if (!m.load_state(d, &why)) { fprintf(stderr, "load state: %s\n", why.c_str()); return 1; }
+        fprintf(stderr, "state loaded from %s (%zu bytes)\n", load_file.c_str(), d.size());
+    }
     for (int64_t t = 0; t < total; t += slice) {
         double now = t / m.cpu_clock;
+        if (save_at >= 0 && now >= save_at) {
+            std::vector<uint8_t> d = m.save_state();
+            if (FILE *f = fopen(save_file.c_str(), "wb")) { fwrite(d.data(), 1, d.size(), f); fclose(f); }
+            fprintf(stderr, "state saved to %s (%zu bytes)\n", save_file.c_str(), d.size());
+            save_at = -1;
+        }
         while (mi < midi.size() && midi[mi].first <= now) { for (auto b : midi[mi].second) m.midi_in(b); mi++; }
         while (ki < keys.size() && keys[ki].first <= now) { auto &k = keys[ki].second; m.panel.key(k.first - 36, k.second < 0 ? -k.second : k.second, k.second > 0); ki++; }
         while (bi < buttons.size() && buttons[bi].first <= now) {
@@ -240,6 +270,15 @@ int main(int argc, char **argv) {
             if (idx == 40 || idx == 41) m.audio_button[idx - 40] = buttons[bi].second.second;   // Audio Track A/B
             else m.panel.button(idx, buttons[bi].second.second);
             bi++;
+        }
+        for (auto &sa : scsi_at) if (sa.t >= 0 && sa.t <= now) {
+            std::string p = sa.path, label;
+            if (efe::is_single_file(p)) {
+                std::string err = efe::make_scsi_disk_file({ sa.path }, true, "asr10-cli-scsi-", p, label);
+                if (!err.empty()) fprintf(stderr, "%s\n", err.c_str());
+            }
+            if (m.scsi.attach(sa.id, p, ScsiDevice::HD)) fprintf(stderr, "SCSI ID %d attached at %.1f s: %s\n", sa.id, now, p.c_str());
+            sa.t = -1;
         }
         for (auto &ins : inserts) if (ins.first >= 0 && ins.first <= now) {
             if (!ins.second.empty() && efe::is_single_file(ins.second)) {   // .efa/.efe: on a temporary floppy
@@ -266,7 +305,9 @@ int main(int argc, char **argv) {
                 }
             }
             if (!wav_in.empty() && now >= in_wav_t) {
-                int nw = (int)(wav_in_rate * sl + 0.5);
+                static double wacc = 0;                  // (exact rate: whole frames, the rest carried over)
+                wacc += wav_in_rate * sl;
+                int nw = (int)wacc; wacc -= nw;
                 if (wav_in_pos < wav_in.size()) {
                     size_t take = std::min((size_t)nw * 2, wav_in.size() - wav_in_pos);
                     m.feed_input(&wav_in[wav_in_pos], take / 2, wav_in_rate);

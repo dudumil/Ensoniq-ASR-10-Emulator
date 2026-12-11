@@ -17,9 +17,12 @@ public:
     // x,y = top-left of the glass; s = scale (1 = WIDTH x HEIGHT logical px); glass = draw the
     // dark glass rectangle behind the digits
     void draw(const Panel &p, float x, float y, uint32_t ticks, float s = 1.0f, bool glass = true);
-    static constexpr float WIDTH = 590, HEIGHT = 100;
+    static constexpr float WIDTH = 590, HEIGHT = 118;
     // the purple LCD instead of the VFD (same draw() call; the size of the screen differs)
     void set_lcd(bool on) { lcd_on = on; }
+    // colour of the lit segments and legends (the unlit ones are a dim shade of it)
+    void set_colour(uint32_t lit);
+    uint32_t colour() const { return lit_; }
     bool lcd() const { return lcd_on; }
     float screen_width() const { return lcd_on ? LcdRenderer::WIDTH : WIDTH; }
     float screen_height() const { return lcd_on ? LcdRenderer::HEIGHT : HEIGHT; }
@@ -28,6 +31,7 @@ public:
 private:
     SDL_Renderer *R = nullptr;
     bool lcd_on = false;
+    uint32_t lit_ = 0x6ff5ea, ghost_ = 0x071716, leg_ghost_ = 0x0b2120;
     LcdRenderer lcd_r;
     static constexpr int NSEG = 16;            // 15 character segments + underline
     SDL_Texture *seg[NSEG] = {}, *seg_glow[NSEG] = {};

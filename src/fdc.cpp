@@ -1,3 +1,4 @@
+#include "state_io.h"
 #include "u8file.h"
 #include "fdc.h"
 #include "ede_image.h"
@@ -283,4 +284,12 @@ void Fdc::run(int clocks) {
     byte_ready = true;
     if (!nd) drq = true;
     else set_irq(true);
+}
+
+// (the disk itself is not in the state: it is inserted again from its file, see Asr10::load_state)
+void Fdc::snap(StateIO &s) {
+    s.tag("FDC ");
+    s(write_protect, side_sel, motor, phase, cmd, cmd_n, cmd_len, res, res_n, res_pos, st0, st1, st2, st3, pcn, nd);
+    s(intrq, drq, seek_int, seek_st0, changed, exec_write, c, h, r, n, eot, byte_pos, secbuf, byte_timer, byte_ready,
+      exec_delay, mt);
 }

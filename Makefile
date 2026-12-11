@@ -4,8 +4,8 @@ CXXFLAGS ?= -O2 -std=c++17 -Wall -Wno-unused-function
 CFLAGS ?= -O2
 INC = -Imusashi -Isrc
 
-MUSASHI_OBJ = build/m68kcpu.o build/m68kops.o build/m68kdasm.o build/softfloat.o
-CORE_OBJ = build/asr10.o build/dac_out.o build/m68302.o build/duart.o build/fdc.o build/es5506.o build/es5510.o build/panel.o build/scsi.o build/efe_disk.o
+MUSASHI_OBJ = build/m68kcpu.o build/m68kstate.o build/m68kops.o build/m68kdasm.o build/softfloat.o
+CORE_OBJ = build/asr10.o build/dac_out.o build/m68302.o build/duart.o build/fdc.o build/es5506.o build/es5510.o build/panel.o build/scsi.o build/raw_disk.o build/efe_disk.o
 
 all: asr10-cli
 
@@ -16,6 +16,8 @@ musashi/m68kops.c: musashi/m68k_in.c musashi/m68kmake.c
 	$(CC) -o build/m68kmake musashi/m68kmake.c && ./build/m68kmake musashi musashi/m68k_in.c
 
 build/m68kcpu.o: musashi/m68kcpu.c musashi/m68kops.c | build
+	$(CC) $(CFLAGS) $(INC) -c $< -o $@
+build/m68kstate.o: musashi/m68kstate.c | build
 	$(CC) $(CFLAGS) $(INC) -c $< -o $@
 build/m68kops.o: musashi/m68kops.c | build
 	$(CC) $(CFLAGS) $(INC) -c $< -o $@
@@ -95,9 +97,13 @@ build/rack_ui.o: src/rack_ui.cpp src/*.h | build
 	$(CXX) $(CXXFLAGS) $(INC) $(SDL_CFLAGS) -c $< -o $@
 build/audio_io.o: src/audio_io.cpp src/*.h | build
 	$(CXX) $(CXXFLAGS) $(INC) $(SDL_CFLAGS) -DASR_WITH_RTAUDIO -c $< -o $@
+build/faceplate.o: src/faceplate.cpp src/*.h | build
+	$(CXX) $(CXXFLAGS) $(INC) $(SDL_CFLAGS) -Ithird_party/stb -c $< -o $@
+build/sample_export.o: src/sample_export.cpp src/*.h | build
+	$(CXX) $(CXXFLAGS) $(INC) -c $< -o $@
 build/settings.o: src/settings.cpp src/*.h | build
 	$(CXX) $(CXXFLAGS) $(INC) -c $< -o $@
 build/rtaudio.o: third_party/rtaudio/RtAudio.cpp | build
 	$(CXX) $(CXXFLAGS) $(AUDIO_DEF) -Ithird_party/rtaudio/include -c $< -o $@
-asr10: $(MUSASHI_OBJ) $(CORE_OBJ) build/sdl_main.o build/vfd.o build/lcd.o build/rack_ui.o build/ui_text.o build/native_menu.o build/audio_io.o build/settings.o build/rtmidi.o build/rtaudio.o
+asr10: $(MUSASHI_OBJ) $(CORE_OBJ) build/sdl_main.o build/vfd.o build/lcd.o build/rack_ui.o build/ui_text.o build/native_menu.o build/audio_io.o build/settings.o build/faceplate.o build/sample_export.o build/rtmidi.o build/rtaudio.o
 	$(CXX) -o $@ $^ $(SDL_LIBS) $(MIDI_LIBS) $(AUDIO_LIBS) -lpthread

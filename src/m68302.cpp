@@ -1,6 +1,7 @@
 // MC68302 IMP peripheral emulation (interrupt controller, ports, timers,
 // chip selects, IDMA, SCC UART mode with buffer descriptors).
 // Register layout per Motorola MC68302UM rev 2 (cross-checked with RTEMS m68302.h).
+#include "state_io.h"
 #include "m68302.h"
 #include <cstdio>
 #include <cstring>
@@ -514,3 +515,12 @@ void M68302::run(int clocks) {
     }
 }
 
+
+void M68302::snap(StateIO &s) {
+    s.tag("6830");
+    s(dpram, bar, scr, br, opt, pbdat_latch, tin_per_clock, gimr, ipr, imr, isr, ext_irq, cur_ipl);
+    s(pacnt, paddr, padat, pbcnt, pbddr, pbdat, pb_last, tim, wrr, wcn, cmr, sapr, dapr, bcr, csr, fcr);
+    for (auto &c : scc) s(c.scon, c.scm, c.dsr, c.scce, c.sccm, c.sccs, c.rxbd, c.txbd, c.rxpos, c.rx_open, c.rx_start,
+                          c.tx_timer, c.tx_bytepos, c.rxfifo, c.rx_timer, c.idle_count, c.tx_wait);
+    s(spmode, simask, simode);
+}

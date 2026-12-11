@@ -9,6 +9,7 @@
 
 class Fdc {
 public:
+    void snap(struct StateIO &s);          // save states (state_io.h)
     void reset();
     uint8_t read(int a);          // a: 0 = MSR, 1 = data
     void    write(int a, uint8_t v);   // a: 0 = aux command (72069), 1 = data

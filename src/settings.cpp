@@ -1,5 +1,6 @@
 // Front-end settings - see settings.h.
 #include "settings.h"
+#include "display_colours.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,8 +37,14 @@ bool Settings::load(const std::string &file) {
         else if (k == "show_keyboard") show_keyboard = n != 0;
         else if (k == "input_level") { float f = (float)atof(v.c_str()); input_level = f < 0 ? 0 : f > 1 ? 1 : f; }
         else if (k == "display") lcd = (v == "lcd");
-        else if (k == "dac") dac_tda = (v != "ideal");
+        else if (k == "colour") colour = display_colour_index(v);
+        else if (k == "dac") {}                // (no longer a choice: always the TDA1541A)
         else if (k == "scsi_dir") scsi_dir = v;
+        else if (k == "floppy_dir") floppy_dir = v;
+        else if (k == "labels_dir") labels_dir = v;
+        else if (k == "scsi_library") scsi_library = v;
+        else if (k.size() == 11 && k.compare(0, 10, "scsi_mount") == 0 && k[10] >= '0' && k[10] <= '7') scsi_mount[k[10] - '0'] = v;
+        else if (k == "scsi_type") { size_t b = v.find('|'); if (b != std::string::npos) scsi_type[v.substr(b + 1)] = atoi(v.c_str()); }
         else if (k == "app_dir") app_dir = v;
         else if (k == "rom_dir") rom_dir = v;
         else if (k == "boot") boot_scsi = v == "scsi";
@@ -65,8 +72,14 @@ bool Settings::save() const {
     fprintf(f, "# 1 = show the keyboard strip below the panel (F9 / View > Show Keyboard)\nshow_keyboard=%d\n", show_keyboard ? 1 : 0);
     fprintf(f, "# Input Level pot: 0..1 (0 = off, 0.667 = 0 dB, 1 = +18 dB)\ninput_level=%.3f\n", input_level);
     fprintf(f, "# display: vfd (the original) or lcd (purple graphic LCD)\ndisplay=%s\n", lcd ? "lcd" : "vfd");
-    fprintf(f, "# dac: tda1541a (the converters of the ASR-10 and OEX-6) or ideal (a perfect converter)\ndac=%s\n", dac_tda ? "tda1541a" : "ideal");
+    fprintf(f, "# colour of the display and of the blue legends: cyan (the original: cyan VFD / purple LCD), red, yellow, green, blue, pink, white, orange, purple\ncolour=%s\n", display_colour(colour).key);
     fprintf(f, "# folder of the SCSI drive images (HD0.img, CD5.iso ...); empty = \"scsi\" next to the program\nscsi_dir=%s\n", scsi_dir.c_str());
+    fprintf(f, "# folder of the floppy disk images shown by the Floppy page\nfloppy_dir=%s\n", floppy_dir.c_str());
+    fprintf(f, "# folder of pictures of real labels and CD covers (Floppy and SCSI pages)\nlabels_dir=%s\n", labels_dir.c_str());
+    fprintf(f, "# folder shown by SCSI > Drive Library (empty = scsi_dir), and the image mounted on each SCSI ID from it\n"
+               "# (empty = what scsi_dir gives, - = nothing on that ID)\nscsi_library=%s\n", scsi_library.c_str());
+    for (int i = 0; i < 8; i++) if (!scsi_mount[i].empty()) fprintf(f, "scsi_mount%d=%s\n", i, scsi_mount[i].c_str());
+    for (auto &t : scsi_type) fprintf(f, "scsi_type=%d|%s\n", t.second, t.first.c_str());
     fprintf(f, "# DI-10 Digital I/O (S/PDIF), fitted when either is set: spdif_in = first channel of the input pair\n"
                "# (1 = inputs 1-2 of the input device), spdif_out = first output of the pair (1 = outs 1-2); 0 = not used\n");
     fprintf(f, "spdif_in=%d\nspdif_out=%d\n", spdif_in < 0 ? 0 : spdif_in + 1, spdif_out < 0 ? 0 : spdif_out * 2 + 1);
@@ -76,4 +89,15 @@ bool Settings::save() const {
     fprintf(f, "# folder of the ROMs chosen when they were not found (empty = the \"roms\" folder next to the program)\nrom_dir=%s\n", rom_dir.c_str());
     fclose(f);
     return true;
+}
+
+// safe start (see safe_start.h): SDL's default output, no input, no MIDI ports, a roomy buffer
+void Settings::reset_audio_midi() {
+    const Settings d;
+    audio_api = "sdl"; audio_out.clear(); audio_in.clear();
+    rate = 0; buffer = 512;
+    in_left = d.in_left; in_right = d.in_right; main_pair = d.main_pair;
+    for (int a = 0; a < 3; a++) aux_pair[a] = d.aux_pair[a];
+    spdif_in = d.spdif_in; spdif_out = d.spdif_out;
+    midi_in.clear(); midi_out.clear(); midi_in_set = true;
 }

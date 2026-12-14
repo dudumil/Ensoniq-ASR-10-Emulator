@@ -2427,9 +2427,11 @@ int main(int argc, char **argv) {
                 ui.draw(UiText::BODY, ui.fit(UiText::BODY, v, f.w - 30.0f), f.x + 8.0f, f.y + 3.0f, VFD);
                 tri_down(f.x + f.w - 12.0f, f.y + f.h / 2.0f, 5, VFD_DIM);
             }
-            {   // "OUTPUT EXPANDER" in the box's face (tools/make_panel_art.py), right aligned over two rules
-                // (made at the window's real pixel size with an area filter, again when that changes)
-                const float tw = 560, th = tw * OEX_TITLE_H / OEX_TITLE_W, right = 1390, top = 548 - th;
+            {   // "Output Expander" where the OEX-6sr has it: at the bottom, after "OEX-6sr" (photo of the box:
+                // left edge, baseline and capitals' height in page units), in a condensed face from
+                // tools/make_panel_art.py, made at the window's real pixel size with an area filter
+                const float left = 350, base = 600, capu = 46, k = capu / OEX_TITLE_CAP;
+                const float tw = OEX_TITLE_W * k, th = OEX_TITLE_H * k;
                 static SDL_Texture *ttex = nullptr;
                 static int ttex_w = 0;
                 const int want = std::clamp((int)std::lround(tw * XS * hq_pixel_scale(R)), 16, OEX_TITLE_W);
@@ -2437,7 +2439,7 @@ int main(int argc, char **argv) {
                     if (ttex) SDL_DestroyTexture(ttex);
                     const int hh = std::max(2, (int)std::lround((double)want * OEX_TITLE_H / OEX_TITLE_W));
                     std::vector<uint32_t> px((size_t)OEX_TITLE_W * OEX_TITLE_H);
-                    for (size_t k = 0; k < px.size(); k++) px[k] = ((uint32_t)OEX_TITLE_ALPHA[k] << 24) | INK;
+                    for (size_t q = 0; q < px.size(); q++) px[q] = ((uint32_t)OEX_TITLE_ALPHA[q] << 24) | INK;
                     std::vector<uint32_t> sm = hq_shrink(px.data(), OEX_TITLE_W, OEX_TITLE_H, want, hh);
                     ttex = SDL_CreateTexture(R, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, want, hh);
                     SDL_UpdateTexture(ttex, nullptr, sm.data(), want * 4);
@@ -2445,10 +2447,8 @@ int main(int argc, char **argv) {
                     SDL_SetTextureScaleMode(ttex, SDL_ScaleModeLinear);
                     ttex_w = want;
                 }
-                SDL_FRect d{ oxp(right - tw), oyp(top), tw * XS, th * XS };
+                SDL_FRect d{ oxp(left), oyp(base - capu), tw * XS, th * XS };
                 SDL_RenderCopyF(R, ttex, nullptr, &d);
-                fill((int)oxp(right - tw), (int)oyp(566), (int)(tw * XS), 1, INK);
-                fill((int)oxp(right - tw), (int)oyp(578), (int)(tw * XS), 1, INK);
             }
             // the user's own pictures for the box (faceplate/oex.png), if there are any
             oex_face.draw(R, SDL_Rect{ XX, XY, XW, XH });

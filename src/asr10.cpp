@@ -82,7 +82,7 @@ Asr10::Asr10() {
         if (DBG(ASR_DBG_PA)) fprintf(stderr, "PA dat=%04x ddr=%04x t=%.4f\n", dat, ddr, total_cycles / cpu_clock);
     };
     duart.tx = [this](int ch, uint8_t b) {
-        if (ch == 0) { if (midi_out) midi_out(b); }
+        if (ch == 0) { midi_clock = total_cycles; if (midi_out) midi_out(b); }
         else {
             if (panel.log) fprintf(stderr, "[PANEL %.4f pc=%06x] %02x %c\n", total_cycles / cpu_clock, last_pc(), b, (b >= 0x20 && b < 0x7f) ? b : '.');
             panel.rx_from_cpu(b);

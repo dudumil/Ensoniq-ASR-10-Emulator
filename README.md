@@ -1,6 +1,6 @@
-# Ensoniq ASR-10 Emulator
-
 I started a [Patreon](https://www.patreon.com/cw/dudumil), in case you want to support me since at the moment I have no sources of income.
+
+# Ensoniq ASR-10 Emulator
 
 ![The emulator starting up: ENSONIQ ASR-10 on the display](docs/screenshot.png)
 

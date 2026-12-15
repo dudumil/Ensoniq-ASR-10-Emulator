@@ -2,7 +2,7 @@
 
 ![The emulator starting up: ENSONIQ ASR-10 on the display](docs/screenshot.png)
 
-*Choose between the original VFD (above) and a purple graphic LCD, like the LCD replacement modules (below), in View › Screen.*
+*Choose between the original VFD (above) and a purple graphic LCD, like the LCD replacement modules (below), in View › Screen, and other display colours in View › Colour.*
 
 ![The same start-up screen with the purple LCD](docs/screenshot-lcd.png)
 
@@ -20,6 +20,8 @@ for both and as an **Audio Unit** for Logic Pro and GarageBand, with installers 
   Ctrl+Shift+D): the images of a folder shown as disks, hard disks and CD-ROMs, with their labels or
   your own pictures of the real labels and CD covers. Click one to put it in the drive or mount it.
   CD images (`.iso`, raw `.bin`) mount as CD-ROMs.
+- **Display colours** (View › Colour): besides the original, red, yellow, green, blue, pink, white,
+  orange or purple, for the VFD or the LCD; the panel's blue legends follow the colour.
 - **Save states:** 8 slots in the app (States menu; Ctrl+Shift+1…8 saves, Ctrl+1…8 loads).
 - **The plug-ins (VST3 and Audio Unit) keep the whole machine in the project:** reopening a project
   carries on exactly where it was, without booting or loading again. Their editor has the Floppy
@@ -47,7 +49,7 @@ for both and as an **Audio Unit** for Logic Pro and GarageBand, with installers 
 - **Fast loading and saving** (optional), with the sequencer and DiskTracks always at real speed.
 - The full rack front panel, with an on-screen keyboard, pitch and mod wheels, and computer keyboard
   shortcuts for every button.
-- Two display types: the original **VFD**, or a **purple graphic LCD** (View › Screen). The VST3 plug-in follows the choice made in the app.
+- Two display types: the original **VFD**, or a **purple graphic LCD** (View › Screen), and **other display colours** (View › Colour): red, yellow, green, blue, pink, white, orange or purple; the blue legends of the panel follow the colour. The VST3 plug-in follows the choice made in the app.
 - **Save states** and the **Floppy Disks / SCSI Drives** pages, in the app and in the plug-ins.
 
 ## Download

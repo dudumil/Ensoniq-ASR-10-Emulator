@@ -2,7 +2,7 @@
 
 ![The emulator starting up: ENSONIQ ASR-10 on the display](docs/screenshot.png)
 
-*Choose between the original VFD (above) and a purple graphic LCD, like the LCD replacement modules (below), in Options.*
+*Choose between the original VFD (above) and a purple graphic LCD, like the LCD replacement modules (below), in View › Screen.*
 
 ![The same start-up screen with the purple LCD](docs/screenshot-lcd.png)
 
@@ -13,6 +13,21 @@ the real instrument: sampling, effects, sequencer, Audio Tracks, disks.
 
 Available as an app for **Windows** and **macOS** (Apple Silicon and Intel), as a **VST3 instrument plug-in**
 for both and as an **Audio Unit** for Logic Pro and GarageBand, with installers or as portable packages.
+
+## New in 2.0
+
+- **Floppy Disks** and **SCSI Drives** pages (Floppy › Disk Library, Ctrl+D; SCSI › Drive Library,
+  Ctrl+Shift+D): the images of a folder shown as disks, hard disks and CD-ROMs, with their labels or
+  your own pictures of the real labels and CD covers. Click one to put it in the drive or mount it.
+  CD images (`.iso`, raw `.bin`) mount as CD-ROMs.
+- **Save states:** 8 slots in the app (States menu; Ctrl+Shift+1…8 saves, Ctrl+1…8 loads).
+- **The plug-ins (VST3 and Audio Unit) keep the whole machine in the project:** reopening a project
+  carries on exactly where it was, without booting or loading again. Their editor has the Floppy
+  Disks and SCSI Drives pages too.
+- **Export Samples to WAV** (File menu), with root key, loops and key ranges.
+- The sampling input goes through a model of the ASR-10's **AD1879** A/D converter.
+- **MIDI Out** at the MIDI cable's real rate (SysEx dumps were sent too fast for some receivers).
+- The ROM files are accepted in either order (low/high), also by the installers.
 
 ## What works
 
@@ -27,12 +42,13 @@ for both and as an **Audio Unit** for Logic Pro and GarageBand, with installers 
 - Output Expander outputs (AUX 1-3) on separate outputs of your audio interface.
 - **DI-10 Digital I/O** (S/PDIF): digital sampling at 44.1 or 48 kHz from a pair of inputs of your
   interface, and the digital output on a pair of its outputs.
-- **TDA1541A** D/A converters modelled with the analog section after them (or a perfect converter).
+- **AD1879** A/D and **TDA1541A** D/A converters modelled, with the analog section after the D/A.
 - Floppy images: raw `.img`, Giebler `.ede` / `.eda` and HxC / Gotek `.hfe`.
 - **Fast loading and saving** (optional), with the sequencer and DiskTracks always at real speed.
 - The full rack front panel, with an on-screen keyboard, pitch and mod wheels, and computer keyboard
   shortcuts for every button.
-- Two display types: the original **VFD**, or a **purple graphic LCD** (View > Options > Display > Screen type). The VST3 plug-in follows the choice made in the app.
+- Two display types: the original **VFD**, or a **purple graphic LCD** (View › Screen). The VST3 plug-in follows the choice made in the app.
+- **Save states** and the **Floppy Disks / SCSI Drives** pages, in the app and in the plug-ins.
 
 ## Download
 
@@ -110,7 +126,7 @@ The ROM and the operating system belong to Ensoniq/E-mu and are **not included**
   (open that page once so that the name is known; otherwise the file gets a generic name).
   Ctrl+W again cancels or stops.
 - **Power:** hold the Power button for about 1 s to restart the machine.
-- **Boot from SCSI:** Options › SCSI drives › *Boot from* › "SCSI drive (no floppy at start)" starts the
+- **Boot from SCSI:** Settings › *Boot from* › "SCSI drive (no floppy at start)" starts the
   machine with an empty floppy drive, booting from a SCSI drive that has the OS on it (command line:
   `--boot scsi` / `--boot floppy`, this run only). The OS disk image is only ever taken from the `roms`
   folder next to the program: nothing is fetched from `%APPDATA%`, so deleting it there removes it.
@@ -120,9 +136,9 @@ The ROM and the operating system belong to Ensoniq/E-mu and are **not included**
 - **ROMs not found:** the program lists the folders it searched and offers "Choose folder..."; the chosen folder is remembered (the plug-in uses it too).
 - **Up + Down together** jumps to the middle of the value's range (0 for -99..+99, 50 for 0..99), as
   on the real unit: right-click an arrow, or press both arrow keys.
-- **Options** (View › Options, Ctrl+O): audio driver (Windows: WASAPI, DirectSound, ASIO...; macOS:
+- **Settings** (Settings menu, Ctrl+O): audio driver (Windows: WASAPI, DirectSound, ASIO...; macOS:
   Core Audio), outputs, sample rate, buffer, AUX 1-3 routing, sampler input, MIDI ports, and the SCSI
-  drives folder. Settings are kept in `%APPDATA%\Ensoniq\ASR10emu\asr10.cfg` (macOS:
+  drives, disk and picture folders. Settings are kept in `%APPDATA%\Ensoniq\ASR10emu\asr10.cfg` (macOS:
   `~/Library/Application Support/Ensoniq/ASR10emu/asr10.cfg`).
 
 **Computer keyboard** (it does not play notes: use a MIDI keyboard or the on-screen keyboard):
@@ -147,10 +163,10 @@ The ROM and the operating system belong to Ensoniq/E-mu and are **not included**
 
 Put disk images named like on a ZuluSCSI in a folder: `HD0.img` is a hard disk on SCSI ID 0,
 `CD5.iso` a CD-ROM on ID 5, and so on. By default the emulator uses a `scsi` folder next to it;
-choose another one in Options › SCSI drives.
+choose another one with SCSI › Choose Drives Folder.
 
-**New formatted drives:** in Options › SCSI drives pick a size (50 MB to 2 GB) and click
-**Create HDn.img**. The image is created on the first free SCSI ID, already formatted exactly as the
+**New formatted drives:** SCSI › Create Formatted Drive, then pick a size (50 MB to 2 GB). The image
+is created on the first free SCSI ID, already formatted exactly as the
 ASR-10's FORMAT SCSI DRIVE does it, so it is ready to use. Restart the ASR-10 (Power) so that the OS
 sees new drives.
 
@@ -160,14 +176,14 @@ While a file is loaded or saved (floppy or SCSI) the emulated ASR-10 runs as fas
 allows instead of at its real speed, so loads, saves and booting take a fraction of the time (booting
 from the OS disk: ~5 s instead of ~15 s). The sound is muted meanwhile (it fades out and back in).
 It stays at real speed while the sequencer plays or records, so Audio Tracks on disk and songs keep
-their timing. Options › Display, sound and disks › **Loading / saving**: *Fast* (default) or *Real
+their timing. Settings › **Loading / saving**: *Fast* (default) or *Real
 speed*. The VST3 plug-in follows the app's choice; in a host it runs ahead with up to ~40% of each
 audio block's time, so the speed-up there is smaller.
 
 ## DI-10 Digital I/O (S/PDIF)
 
 The DI-10 was Ensoniq's digital I/O option (Crystal CS8412-CP receiver, CS8402 transmitter). In
-Options choose **Digital In (DI-10 S/PDIF)** (a pair of inputs of the input device: your interface's
+Settings choose **Digital In (DI-10 S/PDIF)** (a pair of inputs of the input device: your interface's
 S/PDIF input, or any other pair) and/or **Digital Out (DI-10 S/PDIF)** (a pair of outputs). The board
 is fitted as soon as either is used, and the ASR-10 restarts (its OS looks for the board at start).
 
@@ -185,13 +201,12 @@ is fitted as soon as either is used, and the ASR-10 restarts (its OS looks for t
 - VST3: the plug-in follows the app. Its stereo input is also the S/PDIF input, and an extra output
   bus, **S/PDIF Out (DI-10)**, carries the digital output.
 
-## D/A converters
+## A/D and D/A converters
 
-The outputs go through a model of the machine's Philips TDA1541A converters (16-bit words with each
+Sampling goes through a model of the ASR-10's Analog Devices **AD1879** A/D converter. The outputs go through a model of the machine's Philips TDA1541A converters (16-bit words with each
 chip's small bit-weight errors, no oversampling filter so each sample is held for a whole period) and
 of the analog section after them (I/V converter, low-pass filter, coupling capacitor), then are
-resampled to the computer's rate. Options › Display, sound and disks › **D/A converters**: *TDA1541A (as the
-ASR-10)* (default) or *Ideal (perfect converter)*, which only resamples.
+resampled to the computer's rate.
 
 ## VST3 plug-in and Audio Unit
 
@@ -209,12 +224,12 @@ ASR-10)* (default) or *Ideal (perfect converter)*, which only resamples.
 
 - Outputs: Main plus AUX 1-3 (enable them in the host to get them separately), and S/PDIF Out when
   the app fits the DI-10; a stereo input for sampling and Audio Tracks; MIDI In and MIDI Out.
-- The editor is just the panel: click the drive slot to choose a disk image (`.img`, `.ede`, `.eda`, `.hfe`) or
-  instrument files, or drag them onto the panel (where the host passes drops on to plug-ins), use the drive's eject
-  button and the Power button, as in the app.
+- The editor has tabs at the top: **Panel**, **Floppy disks** and **SCSI drives**. On the panel, click
+  the drive slot to choose a disk image (`.img`, `.ede`, `.eda`, `.hfe`) or instrument files, or drag
+  them onto it (where the host passes drops on to plug-ins); on the other two, click a disk or a drive.
 - The plug-in has no settings of its own: change them in the app and the plug-in follows.
-- The project stores the volume and the disks in use; on reopening the ASR-10 boots again with them
-  (RAM contents are not saved: load your sounds, as on the real unit).
+- **Each project keeps its own machine:** the whole machine (memory, disks, settings) is saved with the
+  project, and on reopening it carries on exactly where it was.
 
 ## Building
 
@@ -240,7 +255,8 @@ Technical notes (emulated hardware, protocols, tests), in Portuguese: [docs/TECH
   **SDL2** (zlib); **VST3 SDK** (MIT) and **VSTGUI** (BSD-3-Clause) by Steinberg; the macOS Audio Unit
   is built with Apple's **AudioUnitSDK** (Apache 2.0); the Windows installer is made with **NSIS**
   (zlib/libpng, bzip2 and CPL licences); panel and
-  options page lettering rendered from **GNU FreeFont** FreeSans (GPLv3 with the font exception);
+  page lettering rendered from **Saira** (SIL Open Font License) and **GNU FreeFont** FreeSans (GPLv3
+  with the font exception);
   the 8x8 bitmap font by Daniel Hepper (public domain). The licence texts are in `LICENSES/` (and
   next to Musashi, RtMidi and RtAudio in their folders).
 - VST and ASIO are trademarks of Steinberg Media Technologies GmbH.

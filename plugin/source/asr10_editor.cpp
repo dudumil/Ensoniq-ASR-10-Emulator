@@ -267,14 +267,15 @@ private:
 // ------------------------------------------------------------------ tabs
 class TabBar : public CView {
 public:
-    TabBar(const CRect &r, std::function<void(int)> f) : CView(r), pick(std::move(f)) {}
+    TabBar(const CRect &r, std::function<void(int)> f, std::function<void(int)> c) : CView(r), pick(std::move(f)), pick_ch(std::move(c)) {}
+    void set_channel(int c) { if (c != chan) { chan = c; invalid(); } }
     void set(int t) { if (t != sel) { sel = t; invalid(); } }
     void set_accent(uint32_t a) { if (a != accent) { accent = a; invalid(); } }
     void draw(CDrawContext *ctx) override {
         const CRect v = getViewSize();
         ctx->setFillColor(CColor(24, 25, 28));
         ctx->drawRect(v, kDrawFilled);
-        const double tw = std::min(150.0, v.getWidth() / 3.2), h = v.getHeight();
+        const double tw = std::min(150.0, v.getWidth() / 4.6), h = v.getHeight();
         auto font = makeOwned<CFontDesc>(*kNormalFont);
         font->setSize(std::max(9.0, h * 0.42));
         ctx->setFont(font);
@@ -290,25 +291,56 @@ public:
             ctx->setFontColor(on ? CColor(235, 238, 242) : CColor(150, 154, 160));
             ctx->drawString(NAMES[i], r, kCenterText, true);
         }
+        // MIDI In channel, at the right: a menu
+        const CRect c = channel_rect();
+        ctx->setFillColor(hover == CHANNEL ? CColor(36, 38, 42) : CColor(30, 31, 35));
+        ctx->drawRect(c, kDrawFilled);
+        ctx->setFontColor(chan ? CColor((accent >> 16) & 255, (accent >> 8) & 255, accent & 255) : CColor(150, 154, 160));
+        ctx->drawString(channel_name(chan).c_str(), c, kCenterText, true);
         setDirty(false);
     }
     void onMouseDownEvent(MouseDownEvent &e) override {
         const int t = tab_at(e.mousePosition);
-        if (t >= 0 && pick) pick(t);
         e.consumed = true;
+        if (t == CHANNEL) channel_menu();
+        else if (t >= 0 && pick) pick(t);
     }
     void onMouseMoveEvent(MouseMoveEvent &e) override { const int t = tab_at(e.mousePosition); if (t != hover) { hover = t; invalid(); } }
     void onMouseExitEvent(MouseExitEvent &e) override { if (hover >= 0) { hover = -1; invalid(); } e.consumed = true; }
 private:
+    enum { CHANNEL = 100 };
+    static std::string channel_name(int c) { return c ? "MIDI In: channel " + std::to_string(c) : "MIDI In: as received"; }
+    CRect channel_rect() const {
+        const CRect v = getViewSize();
+        const double w = std::min(200.0, v.getWidth() / 4.0);
+        return CRect(v.right - 8 - w, v.top + 3, v.right - 8, v.bottom);
+    }
+    void channel_menu() {
+        CFrame *f = getFrame();
+        if (!f) return;
+        auto menu = makeOwned<COptionMenu>(channel_rect(), nullptr, -1);
+        for (int c = 0; c <= 16; c++) {
+            CMenuItem *it = menu->addEntry(c ? ("Channel " + std::to_string(c) + " (all notes)").c_str() : "As received from the host");
+            if (it && c == chan) it->setChecked(true);
+        }
+        const CRect r = channel_rect();
+        auto cb = pick_ch;
+        menu->popup(f, CPoint(r.left, r.bottom), [cb](COptionMenu *m) {
+            int32_t i = -1;
+            if (m->getLastItemMenu(i) == m && i >= 0 && i <= 16 && cb) cb(i);
+        });
+    }
     int tab_at(CPoint p) const {
         const CRect v = getViewSize();
-        const double tw = std::min(150.0, v.getWidth() / 3.2);
+        const CRect c = channel_rect();
+        if (p.x >= c.left && p.x < c.right) return CHANNEL;
+        const double tw = std::min(150.0, v.getWidth() / 4.6);
         for (int i = 0; i < 3; i++) if (p.x >= v.left + 8 + i * (tw + 4) && p.x < v.left + 8 + i * (tw + 4) + tw) return i;
         return -1;
     }
     static constexpr const char *NAMES[3] = { "Panel", "Floppy disks", "SCSI drives" };
-    std::function<void(int)> pick;
-    int sel = 0, hover = -1;
+    std::function<void(int)> pick, pick_ch;
+    int sel = 0, hover = -1, chan = 0;
     uint32_t accent = 0x3fa9f5;
 };
 
@@ -596,7 +628,7 @@ bool PLUGIN_API Editor::open(void *parent, const PlatformType &type) {
     page->on_close = [this]() { show_tab(0); };
     page->setVisible(false);
     frame->addView(page);
-    tabs = new TabBar(CRect(0, 0, fw, bar), [this](int t) { show_tab(t); });
+    tabs = new TabBar(CRect(0, 0, fw, bar), [this](int t) { show_tab(t); }, [this](int c) { plug->edit_midi_channel(c); });
     frame->addView(tabs);
 
     // messages (disk inserted, errors...) appear for a few seconds over the bottom of the panel
@@ -649,6 +681,7 @@ void Editor::tick() {
     }
     if (++settings_ticks >= 60) { settings_ticks = 0; plug->engine().check_settings(); }   // ~2 s
     EngineSnapshot s = plug->engine().snapshot();
+    if (tabs) tabs->set_channel(plug->midi_channel());
     if (tabs) tabs->set_accent(display_colour(plug->engine().colour()).accent);
     if (rack->isVisible()) rack->update(s);
     if (page && page->isVisible()) page->update(s);

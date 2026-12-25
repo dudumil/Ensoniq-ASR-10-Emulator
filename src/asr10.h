@@ -36,6 +36,7 @@ public:
 
     // run for the given number of CPU clocks
     void run(int64_t clocks);
+    void fast_move();
     uint64_t cycles() const { return total_cycles; }
     // Fast disk access: true while the floppy or a SCSI drive has been in use in the last second (of
     // the machine's time) and the sequencer is stopped (PLAY / REC off: Audio Tracks on disk and songs
@@ -132,6 +133,7 @@ public:
     int voice_slot_offset = 31;          // CS1 write-only registers (OTTO page map)
 
     double cpu_clock = 16000000.0;
+    bool fast_moves = true;            // the OS's long memory moves in a fraction of their time (fast_move())
     double otto_clock = 30476180.0 / 2;   // 15.238 MHz -> 29.76 kHz with 32 voices
     double otto_clock_44k = 33868800.0 / 2;   // 16.934 MHz -> 44.1 kHz with 24 voices
     // The 44.1 kHz effects run the OTTO with 24 voice slots from a second clock (the OS shows

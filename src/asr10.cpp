@@ -627,12 +627,38 @@ void Asr10::eject_disk() {
     disk_change_pulse();
 }
 
+// The OS closes and opens gaps in the sample memory with two loops of its ROM, a long word at a
+// time: about 2 MB per second, twice over. Copying an effect into an instrument (Command/Effects,
+// COPY TO INST) with 10 MB loaded stops the panel for 10 seconds, on the real machine too, as if
+// it had crashed. When the CPU is in one of these loops, 64 more long words are moved at
+// once, with the registers as the loop would leave them (the interrupts still come in between).
+//   move.l (A0)+,(A1)+ / dbra D0 / dbra D5      move.l -(A4),-(A5) / dbra D2 / dbra D1
+void Asr10::fast_move() {
+    uint32_t pc = m68k_get_reg(nullptr, M68K_REG_PC) & 0xffffff;
+    if (rmap[pc >> 13] != P_ROM) return;
+    uint32_t op = read(pc, 2);
+    if (op == 0x51ca || op == 0x51c8) { pc -= 2; op = read(pc, 2); }   // at the first dbra: as many moves are left
+    const bool up = op == 0x2b24;
+    if (!up && op != 0x22d8) return;
+    if (read(pc + 2, 4) != (up ? 0x51cafffcu : 0x51c8fffcu) || read(pc + 6, 4) != (up ? 0x51c9fff8u : 0x51cdfff8u)) return;
+    const m68k_register_t rs = up ? M68K_REG_A4 : M68K_REG_A0, rd = up ? M68K_REG_A5 : M68K_REG_A1, rn = up ? M68K_REG_D2 : M68K_REG_D0;
+    uint32_t src = m68k_get_reg(nullptr, rs), dst = m68k_get_reg(nullptr, rd), n = m68k_get_reg(nullptr, rn);
+    const uint32_t k = std::min<uint32_t>(64, n & 0xffff);      // (the last one is left to the CPU)
+    if (!k) return;
+    for (uint32_t i = 0; i < k; i++) {
+        if (up) { src -= 4; dst -= 4; write(dst, read(src, 4), 4); }
+        else { write(dst, read(src, 4), 4); src += 4; dst += 4; }
+    }
+    m68k_set_reg(rs, src); m68k_set_reg(rd, dst); m68k_set_reg(rn, n - k);
+}
+
 void Asr10::run(int64_t clocks) {
     int64_t target = total_cycles + clocks;
     if (di10) update_lock();
     update_tin();
     asr_instr_hook_on = on_instr ? 1 : 0;
     while ((int64_t)total_cycles < target) {
+        if (fast_moves) fast_move();
         int c = m68k_execute(32);
         total_cycles += c;
         imp.run(c);

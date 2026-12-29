@@ -1,8 +1,8 @@
 // The emulated ASR-10 inside the plug-in: owns one Asr10 machine and runs it in step with the host.
 //
-// The 68000 core (Musashi) keeps its state in globals, so several plug-in instances share it:
-// every access to a machine goes through one process-wide lock and the CPU context of the
-// instance that wants to run is swapped in first (activate()).
+// Each machine has its own 68000 and its own lock, so several plug-in instances run at the same time
+// (hosts process them on several threads). Only whole image files, which instances can share, go
+// through one lock for all (image_files(), u8file.h).
 #pragma once
 #include <filesystem>
 #include <cstdint>
@@ -90,8 +90,7 @@ public:
     void save_floppy();                            // write back a modified floppy image
 
 private:
-    void activate();                               // global lock must be held
-    void run_commands();                           // global lock held, machine active
+    void run_commands();                           // (mx held)
     void ensure_frames(size_t frames);
     void set_status(const std::string &s);
     std::string attach_scsi_folder(Asr10 &a);     // (re)attach the folder's drives + the user's images
@@ -99,7 +98,7 @@ private:
     void apply_settings(Asr10 &a, bool first);     // read asr10.cfg and apply it
 
     std::unique_ptr<Asr10> m;
-    std::vector<unsigned char> cpu_ctx;
+    std::mutex mx;                                 // guards the machine
     bool ok = false;
     std::string err, user_dir, res_dir;
     double fs = 44100;

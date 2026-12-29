@@ -1,5 +1,6 @@
 // Ensoniq ASR-10 machine: MC68302 + ES5506 OTTO + ES5510 ESP + uPD72069 FDC + 2681 DUART
 #pragma once
+#include "midi_held.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -27,6 +28,10 @@ public:
     static std::vector<uint8_t> pack_state(const std::vector<uint8_t> &raw);   //  and the packing, done without the machine)
     bool load_state(const std::vector<uint8_t> &data, std::string *why = nullptr);
     Asr10();
+    ~Asr10();
+    Asr10(const Asr10 &) = delete;
+    Asr10 &operator=(const Asr10 &) = delete;
+    struct m68k_state *cpu68 = nullptr;     // this machine's 68000 (musashi/m68k.h)
     bool load_rom(const std::string &lo, const std::string &hi);   // split 27C010 pair
     bool load_rom_interleaved(const std::string &path);
     bool load_rom_dir(const std::string &dir);                       // asr_lo/hi.bin or the original dump names
@@ -107,7 +112,8 @@ public:
     // MIDI In. Patch Select from another Ensoniq (controller 70: 0x40 left, 0x20 right) also works the
     // ASR-10's own Patch Select lines, so that the edit pages show it (OO / XO / OX / XX) as with the
     // buttons; the message still reaches the OS as MIDI
-    void midi_in(uint8_t b) { duart.rx_byte(0, b); watch_patch_select(b); }
+    void midi_in(uint8_t b) { duart.rx_byte(0, b); held.byte(b); watch_patch_select(b); }
+    MidiHeld held;                     // the notes held by MIDI In: released when a state is loaded
     uint8_t ps_status = 0, ps_ctl = 0; int ps_got = 0;
     void watch_patch_select(uint8_t b);
     std::function<void(uint8_t)> midi_out;
@@ -245,4 +251,3 @@ private:
     int  unknown_log_budget = 400;
 };
 
-extern Asr10 *g_machine;

@@ -243,6 +243,7 @@ static void push(std::mutex &mx, std::vector<std::function<void(Asr10 &)>> &q, s
 void Asr10Engine::button(int idx, bool down) {
     push(cmd_mx, cmds, [idx, down](Asr10 &a) {
         if (idx == AUDIO_A || idx == AUDIO_B) a.audio_button[idx - AUDIO_A] = down;
+        else if (idx == PATCH_L || idx == PATCH_R) a.set_patch_select(idx - PATCH_L, down);
         else if (idx >= 0 && idx < 64) a.panel.button(idx, down);
     });
 }

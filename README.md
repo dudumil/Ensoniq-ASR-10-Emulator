@@ -136,6 +136,9 @@ The ROM and the operating system belong to Ensoniq/E-mu and are **not included**
   folder next to the program: nothing is fetched from `%APPDATA%`, so deleting it there removes it.
 - **Patch Select:** the two buttons on the keyboard strip work as on the ASR-10 keyboard (and the rack's rear Patch Select jack): click = held, right click = latched on/off (to have both, `**`), keys `[` and `]`.
 - **Input Level pot:** left of the input LEDs (on the real rack it is on the back panel). Drag it up/down or use the mouse wheel over it; double click = 0 dB. Range: off to +18 dB (0 dB at two thirds of the travel). The gain is applied before the A/D, so the input LEDs and the OS level meter follow it, and too much gain clips as on the hardware.
+- **Sampling sources:** press Sample, then choose `REC SRC` with the arrows. `INPUTDRY` records the audio
+  input, `INPUT+FX` the input through the current effect (the instruments then play without it), and
+  `MAIN-OUT` resamples the ASR-10's own main output with its effects, whatever comes in at the input.
 - **SCSI activity LED:** the red LED above the floppy drive blinks while the SCSI bus is in use: slowly while reading, fast while writing.
 - **ROMs not found:** the program lists the folders it searched and offers "Choose folder..."; the chosen folder is remembered (the plug-in uses it too).
 - **Up + Down together** jumps to the middle of the value's range (0 for -99..+99, 50 for 0..99), as
@@ -231,6 +234,11 @@ resampled to the computer's rate.
 - The editor has tabs at the top: **Panel**, **Floppy disks** and **SCSI drives**. On the panel, click
   the drive slot to choose a disk image (`.img`, `.ede`, `.eda`, `.hfe`) or instrument files, or drag
   them onto it (where the host passes drops on to plug-ins); on the other two, click a disk or a drive.
+- **Computer keyboard:** click the plug-in's window, then use the app's keys (see the table above; Ctrl+E and
+  Ctrl+Space / Shift+Space too). On the Floppy and SCSI pages the arrows and Page Up / Down scroll and Esc
+  closes. The other keys and Ctrl / Cmd shortcuts are left to the host. **Keyboard: on / off** at the top right
+  gives all the keys back to the host (kept in the project). Some hosts keep keys such as Space for
+  themselves; look for an option such as "send all keyboard input to the plug-in".
 - The plug-in has no settings of its own: change them in the app and the plug-in follows.
 - **Each project keeps its own machine:** the whole machine (memory, disks, settings) is saved with the
   project, and on reopening it carries on exactly where it was.

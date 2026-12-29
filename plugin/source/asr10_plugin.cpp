@@ -259,6 +259,7 @@ static const int32 kStateMagic = 0x41535231;   // "ASR1"
 static const int32 kMachineMagic = 0x4d414348; // "MACH": a save state of the machine follows
 static const int32 kMidiChMagic = 0x4d494348;  // "MICH": the MIDI In channel follows
 static const int32 kLibsMagic = 0x4c494253;    // "LIBS": the editor's folders and the SCSI images' kinds follow
+static const int32 kKeysMagic = 0x4b455942;    // "KEYB": the computer keyboard works the panel (0 / 1)
 
 tresult PLUGIN_API Plugin::getState(IBStream *state) {
     IBStreamer s(state, kLittleEndian);
@@ -284,6 +285,8 @@ tresult PLUGIN_API Plugin::getState(IBStream *state) {
     for (int t : ty) s.writeInt32(t);
     s.writeInt32(kMidiChMagic);                     // (added later: optional when read)
     s.writeInt32(midi_ch.load());
+    s.writeInt32(kKeysMagic);                       // (added later: optional when read)
+    s.writeInt32(editor_keys ? 1 : 0);
     return kResultOk;
 }
 
@@ -321,6 +324,8 @@ tresult PLUGIN_API Plugin::setState(IBStream *state) {
     if (!(s.readInt32(cm) && cm == kMidiChMagic && s.readInt32(mc))) mc = 0;
     midi_ch = std::clamp((int)mc, 0, 16);
     setParamNormalized(kMidiChannel, midi_ch.load() / 16.0);
+    int32 km = 0, ko = 1;
+    editor_keys = !(s.readInt32(km) && km == kKeysMagic && s.readInt32(ko)) || ko != 0;
     volume = vol; (void)clk;
     setParamNormalized(kVolume, volume);
     eng.analog(Asr10::AN_VOLUME, (uint16_t)(volume * 1000));

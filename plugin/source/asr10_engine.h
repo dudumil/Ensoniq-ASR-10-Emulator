@@ -51,7 +51,8 @@ public:
     std::vector<uint8_t> take_midi_out();          // bytes sent by the ASR (audio thread)
 
     // ----- control (any thread; queued and applied by process(), or directly when not processing)
-    void button(int idx, bool down);               // panel button (RackUI index / AUDIO_A / AUDIO_B)
+    void button(int idx, bool down);               // panel button (RackUI index / AUDIO_A / AUDIO_B / PATCH_L / PATCH_R)
+    static constexpr int PATCH_L = 42, PATCH_R = 43;   // the keyboard's Patch Select buttons
     void analog(int ch, uint16_t v);
     void insert_disk(const std::string &path);     // floppy (or SCSI hard disk when > 2 MB)
     void insert_files(const std::vector<std::string> &files);   // .efe/.efa files: put on a temporary floppy

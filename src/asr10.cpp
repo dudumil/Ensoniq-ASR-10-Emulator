@@ -543,18 +543,32 @@ void Asr10::input_frame(double frame_rate) {
         return (int16_t)(c18 >> 2);
     };
     int16_t sl = conv(l, 60.0 / 131072.0, 1.0), sr = conv(r, -45.0 / 131072.0, 0.99655);   // (-0.03 dB)
-    if (digital_selected()) return;            // the SCCs take the DI-10's data then
-    if (imp.scc_sync_active(0)) { imp.scc_sync_rx(0, (uint8_t)(sl >> 8)); imp.scc_sync_rx(0, (uint8_t)sl); }
-    if (imp.scc_sync_active(1)) { imp.scc_sync_rx(1, (uint8_t)(sr >> 8)); imp.scc_sync_rx(1, (uint8_t)sr); }
+    adc_out[0] = sl; adc_out[1] = sr;
+    if (rec_src() == REC_INPUT) record_frame(sl, sr);   // (otherwise the SCCs take other data: rec_src())
+}
+void Asr10::record_frame(int16_t l, int16_t r) {
+    if (imp.scc_sync_active(0)) { imp.scc_sync_rx(0, (uint8_t)(l >> 8)); imp.scc_sync_rx(0, (uint8_t)l); }
+    if (imp.scc_sync_active(1)) { imp.scc_sync_rx(1, (uint8_t)(r >> 8)); imp.scc_sync_rx(1, (uint8_t)r); }
 }
 
 void Asr10::otto_frame() {
     int32_t ch[12];
     otto.generate_frame(ch);
     lrclk = !lrclk;
+    adc_out[0] = adc_out[1] = 0;
     input_frame(otto.sample_rate(otto_master()));
+    const RecSrc src = rec_src();
     double l = 0, r = 0;
-    if (fx_enabled) {
+    if (src == REC_INPUT_FX) {
+        esp.ser_w(0, adc_out[0]); esp.ser_w(1, adc_out[1]);
+        for (int p = 1; p < 4; p++) if (esp_route[p] >= 0) { esp.ser_w(p * 2, 0); esp.ser_w(p * 2 + 1, 0); }
+        esp.run_frame();
+        const bool off = esp.halted();
+        if (!fx_enabled) record_frame(adc_out[0], adc_out[1]);          // (the program's "effects off")
+        else record_frame(off ? 0 : esp.ser_r(2), off ? 0 : esp.ser_r(3));
+        for (int c = 0; c < 6; c++)
+            if (c < 3 || aux_to_main[c - 3]) { l += ch[c * 2]; r += ch[c * 2 + 1]; }
+    } else if (fx_enabled) {
         // OTTO serial channels feed the ESP serial inputs; ESP SER1 drives the main DAC
         static const char *tsine = getenv("ASR_TEST_SINE");   // debug: freq[:amp] sine into ESP input 1
         if (tsine) {
@@ -574,11 +588,13 @@ void Asr10::otto_frame() {
         if (esp.halted()) {   // while the OS reloads the ESP the outputs are silent on the real unit
             l = r = 0;
         }
+        if (src == REC_MAIN_OUT) record_frame((int16_t)(l / 16.0), (int16_t)(r / 16.0));
         for (int c = 0; c < 6; c++)
             if ((direct_mask & (1 << c)) && (c < 3 || aux_to_main[c - 3])) { l += ch[c * 2]; r += ch[c * 2 + 1]; }
     } else {
         for (int c = 0; c < 6; c++)
             if (c < 3 || aux_to_main[c - 3]) { l += ch[c * 2]; r += ch[c * 2 + 1]; }
+        if (src == REC_MAIN_OUT) record_frame(to16(ch[0] + ch[2] + ch[4]), to16(ch[1] + ch[3] + ch[5]));
     }
     for (int c = 0; c < 6; c++) { chan_peak[c] = std::max(chan_peak[c], std::abs(ch[c * 2]) + 0); }
     const float k = 1.0f / 524288.0f;

@@ -89,6 +89,17 @@ public:
     void feed_digital(const float *lr, size_t frames, double rate);   // S/PDIF input (thread safe)
     double digital_rate() const { return dig_locked ? dig_rate : 0; }   // 0 = the receiver is not locked
     bool digital_selected() const { return (op_pins & 0x2f) == 0; }   // DUART OP pins: REC SRC=DIGITAL
+    // The DUART OP pins select what the serial ports record (REC SRC; the OS has a table at $FFF8E252:
+    // $2E INPUTDRY, $57 INPUT+FX, $36 MAIN-OUT, $00 DIGITAL):
+    //  - INPUTDRY: the A/D converter
+    //  - INPUT+FX: the A/D converter feeds the effects chip (in place of BUS1) and its output is
+    //    recorded; the voices go to the outputs dry, and an Audio Track plays what is recorded
+    //  - MAIN-OUT: the data of the main D/A converter (BUS1-3 with the effect); the inputs are not used
+    enum RecSrc { REC_INPUT, REC_INPUT_FX, REC_MAIN_OUT, REC_DIGITAL };
+    RecSrc rec_src() const {
+        switch (op_pins & 0x7f) { case 0x57: return REC_INPUT_FX; case 0x36: return REC_MAIN_OUT; }
+        return digital_selected() ? REC_DIGITAL : REC_INPUT;
+    }
     std::vector<float> audio_dig;      // S/PDIF output, interleaved L/R at out_rate (when di10)
     float dig_peak[2] = { 0, 0 };      // S/PDIF input peaks (reset by the consumer)
 
@@ -188,6 +199,8 @@ public:
 private:
     void otto_frame();
     void input_frame(double frame_rate);
+    void record_frame(int16_t l, int16_t r);          // one stereo sample into SCC1 / SCC2
+    int16_t adc_out[2] = { 0, 0 };     // the A/D converter's last sample
     std::mutex input_mx;
     std::deque<float> input;
     std::atomic<size_t> in_count{0};
